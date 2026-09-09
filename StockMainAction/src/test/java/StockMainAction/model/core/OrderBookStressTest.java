@@ -2,6 +2,7 @@ package StockMainAction.model.core;
 
 import StockMainAction.model.account.AccountSnapshot;
 import StockMainAction.model.user.UserAccount;
+import java.util.ArrayList;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -12,6 +13,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Test;
 
 import static org.junit.Assert.*;
@@ -109,6 +111,47 @@ public class OrderBookStressTest {
         book.close();
     }
 
+    @Test
+    public void concurrentMarketSellsFromSameAccountReturnStructuredRejections() throws Exception {
+        OrderBook book = new OrderBook(null, FIXED_CLOCK);
+        int attempts = 8;
+        TestTrader seller = new TestTrader("seller", new SlowFirstSnapshotAccount(0, 1));
+        for (int i = 0; i < attempts; i++) {
+            TestTrader buyer = new TestTrader("buyer-" + i, 100, 0);
+            book.submitBuyOrder(Order.createLimitBuyOrder(100, 1, buyer), 100);
+        }
+
+        ExecutorService pool = Executors.newFixedThreadPool(attempts);
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<ExecutionResult>> futures = new ArrayList<>();
+        for (int i = 0; i < attempts; i++) {
+            futures.add(pool.submit(() -> {
+                await(start);
+                return book.marketSell(seller, 1);
+            }));
+        }
+        start.countDown();
+
+        AtomicInteger filled = new AtomicInteger();
+        AtomicInteger rejected = new AtomicInteger();
+        for (Future<ExecutionResult> future : futures) {
+            ExecutionResult result = future.get(10, TimeUnit.SECONDS);
+            if (result.filledVolume() == 1) {
+                filled.incrementAndGet();
+            } else {
+                assertEquals("insufficient stocks", result.failureReason());
+                rejected.incrementAndGet();
+            }
+        }
+        pool.shutdown();
+        assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
+
+        assertEquals(1, filled.get());
+        assertEquals(attempts - 1, rejected.get());
+        assertEquals(0, seller.getAccount().snapshot().totalStocks());
+        book.close();
+    }
+
     private static void await(CountDownLatch latch) {
         try {
             latch.await();
@@ -143,13 +186,39 @@ public class OrderBookStressTest {
         private final UserAccount account;
 
         private TestTrader(String type, double cash, int stocks) {
+            this(type, new UserAccount(cash, stocks));
+        }
+
+        private TestTrader(String type, UserAccount account) {
             this.type = type;
-            this.account = new UserAccount(cash, stocks);
+            this.account = account;
         }
 
         @Override public UserAccount getAccount() { return account; }
         @Override public String getTraderType() { return type; }
         @Override public void updateAfterTransaction(String side, int volume, double price) { }
         @Override public void updateAverageCostPrice(String side, int volume, double price) { }
+    }
+
+    private static final class SlowFirstSnapshotAccount extends UserAccount {
+        private final ThreadLocal<Boolean> firstSnapshot = ThreadLocal.withInitial(() -> true);
+
+        private SlowFirstSnapshotAccount(double cash, int stocks) {
+            super(cash, stocks);
+        }
+
+        @Override
+        public AccountSnapshot snapshot() {
+            if (firstSnapshot.get()) {
+                firstSnapshot.set(false);
+                try {
+                    Thread.sleep(50);
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(ex);
+                }
+            }
+            return super.snapshot();
+        }
     }
 }

@@ -112,6 +112,41 @@ public final class VolumeSeriesLifecycle {
         ma10.fireSeriesChanged();
     }
 
+    /**
+     * 僅更新最新成交量 bucket 對應的移動平均點。
+     * 同一 bucket 內的成交量會持續累加，因此只需要覆寫最後一點；
+     * 產生新 bucket 時則追加一點。
+     */
+    public static boolean updateLatestMovingAverages(XYSeries volumeSeries, XYSeries ma5, XYSeries ma10,
+            int maxPoints) {
+        if (volumeSeries == null || ma5 == null || ma10 == null || volumeSeries.getItemCount() == 0) {
+            return false;
+        }
+        int lastIndex = volumeSeries.getItemCount() - 1;
+        Number x = volumeSeries.getX(lastIndex);
+        int safeLimit = Math.max(1, maxPoints);
+        upsertMovingAveragePoint(ma5, x, movingAverageAt(volumeSeries, lastIndex, 5), safeLimit);
+        upsertMovingAveragePoint(ma10, x, movingAverageAt(volumeSeries, lastIndex, 10), safeLimit);
+        return true;
+    }
+
+    private static void upsertMovingAveragePoint(XYSeries series, Number x, double value, int maxPoints) {
+        if (series.getMaximumItemCount() != maxPoints) {
+            series.setMaximumItemCount(maxPoints);
+        }
+        int count = series.getItemCount();
+        if (count > 0 && series.getX(count - 1).longValue() == x.longValue()) {
+            series.updateByIndex(count - 1, value);
+            return;
+        }
+        int existingIndex = series.indexOf(x);
+        if (existingIndex >= 0) {
+            series.updateByIndex(existingIndex, value);
+        } else {
+            series.add(x, value);
+        }
+    }
+
     private static double movingAverageAt(XYSeries series, int indexInclusive, int period) {
         double sum = 0.0;
         int count = 0;

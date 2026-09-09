@@ -6,14 +6,14 @@ import StockMainAction.model.core.Trader;
 import StockMainAction.model.core.OrderBook;
 import StockMainAction.model.core.Stock;
 import StockMainAction.model.core.OrderSide;
+import StockMainAction.model.core.OrderType;
+import StockMainAction.model.bot.BotDecision;
+import StockMainAction.model.bot.MarketSnapshot;
+import StockMainAction.model.bot.BotRiskManager;
 import StockMainAction.model.strategy.OrderIntent;
 import StockMainAction.model.strategy.OrderAgeTracker;
-import StockMainAction.StockMarketSimulation;
 import java.util.Random;
 import java.time.Clock;
-import java.util.LinkedList;
-import java.util.Queue;
-import javax.swing.JOptionPane;
 import java.text.DecimalFormat;
 import StockMainAction.util.logging.MarketLogger;
 import StockMainAction.util.logging.DecisionFactorLogger;
@@ -29,19 +29,16 @@ import java.util.stream.Collectors;
  */
 public class RetailInvestorAI implements Trader {
 
-    private StockMarketSimulation simulation;
     private final Random random;
     private final Random randProfile; // 每位散戶專屬隨機源（由 traderID 決定）
     private double buyThreshold = 0.95; // 調低門檻以增加買入機會
     private double sellThreshold = 3.5; // 調低門檻以增加賣出機會
     private boolean ignoreThreshold = false;
-    private Queue<Double> priceHistory; // 儲存最近價格數據，用於分析趨勢
     private String traderID; // 散戶的唯一標識符
     private final double initialCash; // 新增：每位散戶的初始資金
     private UserAccount account;
     private OrderBook orderBook; // 亦可在 makeDecision 時指定
     private Stock stock;  // 股票實例
-    private boolean autoInputOrderAmount = true; // 是否自動輸入訂單金額
     private DecimalFormat decimalFormat = new DecimalFormat("#,##0.00"); // 格式化價格顯示
     private static final MarketLogger logger = MarketLogger.getInstance();
 
@@ -82,10 +79,6 @@ public class RetailInvestorAI implements Trader {
     // 快取：本 tick 使用的策略設定（避免到處 null-check）
     private transient StockMarketModel.RetailStrategyConfig retailCfgCache = null;
 
-    // 短期和長期 SMA (如有用到可自行擴充)
-    private int shortSmaPeriod = 5;
-    private int longSmaPeriod = 20;
-
     /* ==== 依技術面計算掛單價的權重（可視需要調整） ==== */
     private double smaWeight = 0.50;   // 價格偏離 SMA 的影響
     private double rsiWeight = 0.30;   // RSI 超買超賣的影響
@@ -117,9 +110,6 @@ public class RetailInvestorAI implements Trader {
         this.orderAges = new OrderAgeTracker(clock);
         this.randProfile = new Random(traderID.hashCode());
         this.initialCash = initialCash;
-
-        // 初始化價格歷史
-        this.priceHistory = new LinkedList<>();
 
         // 設置隨機的買入和賣出門檻
         this.buyThreshold = 0.01 + randProfile.nextDouble() * 0.05; // 1% 到 6%
@@ -188,6 +178,11 @@ public class RetailInvestorAI implements Trader {
         return account;
     }
 
+    void bindTradingContext(OrderBook orderBook, Stock stock) {
+        this.orderBook = java.util.Objects.requireNonNull(orderBook, "orderBook");
+        this.stock = java.util.Objects.requireNonNull(stock, "stock");
+    }
+
     @Override
     public String getTraderType() {
         return "RETAIL_INVESTOR";
@@ -229,7 +224,7 @@ public class RetailInvestorAI implements Trader {
 
         // 通過 model 更新 UI
         if (model != null) {
-            model.notifyListenersOfUpdates();
+            model.updateLabels();
         }
     }
 
@@ -269,7 +264,7 @@ public class RetailInvestorAI implements Trader {
 
         // 通過 model 更新 UI
         if (model != null) {
-            model.notifyListenersOfUpdates();
+            model.updateLabels();
         }
     }
 
@@ -1174,11 +1169,8 @@ public class RetailInvestorAI implements Trader {
                     if (bestAsk > 0) px = Math.min(px, bestAsk);
                 } catch (Exception ignore) { logOptionalFailure(ignore); }
                 px = orderBook.adjustPriceToUnit(px);
-                Order buyOrder = Order.createLimitBuyOrder(px, buyAmount, this);
-                trackOrderCreation(buyOrder.getId());
-                executeIntent(orderBook, OrderIntent.limit(OrderSide.BUY,
-                        buyAmount, px, "retail limit buy"));
-                return buyAmount;
+                return submitTrackedLimitOrder(OrderSide.BUY, buyAmount, px,
+                        "retail limit buy") ? buyAmount : 0;
             }
         } catch (Exception ignore) { logOptionalFailure(ignore); }
 
@@ -1218,11 +1210,8 @@ public class RetailInvestorAI implements Trader {
                     if (bestBid > 0) px = Math.max(px, bestBid);
                 } catch (Exception ignore) { logOptionalFailure(ignore); }
                 px = orderBook.adjustPriceToUnit(px);
-                Order sellOrder = Order.createLimitSellOrder(px, sellAmount, this);
-                trackOrderCreation(sellOrder.getId());
-                executeIntent(orderBook, OrderIntent.limit(OrderSide.SELL,
-                        sellAmount, px, "retail limit sell"));
-                return sellAmount;
+                return submitTrackedLimitOrder(OrderSide.SELL, sellAmount, px,
+                        "retail limit sell") ? sellAmount : 0;
             }
         } catch (Exception ignore) { logOptionalFailure(ignore); }
 
@@ -1230,6 +1219,96 @@ public class RetailInvestorAI implements Trader {
         var result = executeIntent(orderBook, OrderIntent.market(OrderSide.SELL,
                 sellAmount, "retail market sell"));
         return result.execution() != null ? result.execution().filledVolume() : 0;
+    }
+
+    /** Executes a validated machine intent through the same risk and order pipeline as every other trader. */
+    public boolean executeBotDecision(BotDecision decision, MarketSnapshot snapshot) {
+        if (decision == null || snapshot == null) return false;
+        if (orderBook == null && model != null && model.getOrderBook() != null && model.getStock() != null) {
+            bindTradingContext(model.getOrderBook(), model.getStock());
+        }
+        if (orderBook == null) return false;
+        orderCancelCounter++;
+        if (orderCancelCounter >= ORDER_CANCEL_INTERVAL) {
+            orderCancelCounter = 0;
+            cancelOutdatedOrders();
+        }
+        if (snapshot.openOrderCount() >= 3) {
+            refreshOwnOrders();
+            return true;
+        }
+        if (decision.action() == BotDecision.Action.HOLD || decision.confidence() < 0.20) return true;
+
+        OrderSide side = decision.action() == BotDecision.Action.BUY ? OrderSide.BUY : OrderSide.SELL;
+        int quantity;
+        if (side == OrderSide.BUY) {
+            quantity = (int) Math.floor(account.getAvailableFunds() * decision.quantityRatio()
+                    / Math.max(0.01, snapshot.price()));
+            quantity = Math.min(quantity, maxBotBuyQuantityWithinHardLimit(snapshot, decision));
+        } else {
+            quantity = (int) Math.floor(account.getStockInventory() * decision.quantityRatio());
+        }
+        if (quantity <= 0) return true;
+
+        OrderIntent intent;
+        if (decision.orderType() == OrderType.MARKET) {
+            intent = OrderIntent.market(side, quantity, "elite AI: " + decision.reason());
+        } else {
+            double reference = side == OrderSide.BUY && snapshot.bestBid() > 0.0
+                    ? snapshot.bestBid()
+                    : side == OrderSide.SELL && snapshot.bestAsk() > 0.0
+                            ? snapshot.bestAsk() : snapshot.price();
+            double tick = orderBook.getTickSize(reference);
+            double price = orderBook.adjustPriceToUnit(Math.max(0.01,
+                    reference + decision.priceOffsetTicks() * tick));
+            intent = decision.orderType() == OrderType.FOK
+                    ? OrderIntent.fok(side, quantity, price, "elite AI: " + decision.reason())
+                    : OrderIntent.limit(side, quantity, price, "elite AI: " + decision.reason());
+        }
+        var result = executeIntent(orderBook, intent);
+        if (result.accepted() && decision.orderType() == OrderType.LIMIT && result.submission() != null) {
+            trackOrderCreation(result.submission().orderId());
+        }
+        return result.accepted();
+    }
+
+    /**
+     * Final bot-side guard shared by local and API decisions. Outstanding buy orders reserve
+     * position headroom so several accepted orders cannot jointly cross the 15% hard limit.
+     */
+    private int maxBotBuyQuantityWithinHardLimit(MarketSnapshot snapshot, BotDecision decision) {
+        double markPrice = Math.max(0.01, Math.max(snapshot.price(), snapshot.bestAsk()));
+        if (decision.orderType() == OrderType.MARKET) {
+            markPrice *= 1.0 + orderBook.getMaxMarketSlippageRatio();
+        } else {
+            double reference = snapshot.bestBid() > 0.0 ? snapshot.bestBid() : snapshot.price();
+            double tick = orderBook.getTickSize(reference);
+            double limitPrice = orderBook.adjustPriceToUnit(Math.max(0.01,
+                    reference + decision.priceOffsetTicks() * tick));
+            markPrice = Math.max(markPrice, limitPrice);
+        }
+        double equity = account.getTotalFunds() + account.getTotalStocks() * markPrice;
+        long pendingBuyStocks = orderBook.getBuyOrders().stream()
+                .filter(order -> order.getTrader() == this)
+                .mapToLong(Order::getVolume)
+                .sum();
+        double projectedPositionRatio = (account.getTotalStocks() + pendingBuyStocks)
+                * markPrice / Math.max(0.01, equity);
+        if (projectedPositionRatio >= BotRiskManager.SOFT_POSITION_LIMIT_RATIO) return 0;
+        long maxPositionStocks = (long) Math.floor(
+                equity * BotRiskManager.HARD_POSITION_LIMIT_RATIO / markPrice);
+        long remaining = maxPositionStocks - account.getTotalStocks() - pendingBuyStocks;
+        return remaining <= 0 ? 0 : (int) Math.min(Integer.MAX_VALUE, remaining);
+    }
+
+    private void refreshOwnOrders() {
+        List<Order> ownOrders = new ArrayList<>();
+        ownOrders.addAll(orderBook.getBuyOrders().stream().filter(o -> o.getTrader() == this).toList());
+        ownOrders.addAll(orderBook.getSellOrders().stream().filter(o -> o.getTrader() == this).toList());
+        for (Order order : ownOrders) {
+            orderBook.cancelOrder(order.getId());
+            orderAges.remove(order.getId());
+        }
     }
 
     /**
@@ -1253,9 +1332,6 @@ public class RetailInvestorAI implements Trader {
         // 檢查資金
         double totalCost = finalPrice * amount;
         if (funds < totalCost) {
-            if (!autoInputOrderAmount) {
-                showError("資金不足，交易取消");
-            }
             return 0;
         }
 
@@ -1273,11 +1349,8 @@ public class RetailInvestorAI implements Trader {
             }
         } else {
             // 90% 機率使用普通限價單
-            Order buyOrder = Order.createLimitBuyOrder(finalPrice, amount, this);
-            trackOrderCreation(buyOrder.getId());
-            executeIntent(orderBook, OrderIntent.limit(OrderSide.BUY,
-                    amount, finalPrice, "retail limit buy"));
-            return amount;
+            return submitTrackedLimitOrder(OrderSide.BUY, amount, finalPrice,
+                    "retail limit buy") ? amount : 0;
         }
     }
 
@@ -1291,38 +1364,7 @@ public class RetailInvestorAI implements Trader {
      * @return 最終決定的價格
      */
     private double 處理買入價格輸入(int amount, double suggestedPrice, double currentPrice, double funds) {
-        if (!autoInputOrderAmount) {
-            // 手動模式邏輯保持不變
-            String message = String.format(
-                    "散戶 %s 限價買入\n欲買入數量: %d 股\n建議價格: %s\n目前市價: %s\n可用資金: %s\n請輸入買入價格 (或直接確認使用建議價格):",
-                    traderID, amount,
-                    decimalFormat.format(suggestedPrice),
-                    decimalFormat.format(currentPrice),
-                    decimalFormat.format(funds)
-            );
-
-            String inputPrice = JOptionPane.showInputDialog(null, message, decimalFormat.format(suggestedPrice));
-
-            if (inputPrice == null) {
-                return -1; // 取消
-            }
-
-            try {
-                if (!inputPrice.trim().isEmpty()) {
-                    inputPrice = inputPrice.replace(",", "");
-                    double parsed = Double.parseDouble(inputPrice);
-                    return orderBook.adjustPriceToUnit(parsed);
-                }
-            } catch (NumberFormatException e) {
-                showError("價格格式錯誤，交易取消");
-                return -1;
-            }
-
-            return orderBook.adjustPriceToUnit(suggestedPrice);
-        } else {
-            // 自動模式 - 增強AI決策能力
-            return 智能決定買入價格(suggestedPrice, currentPrice);
-        }
+        return 智能決定買入價格(suggestedPrice, currentPrice);
     }
 
     /**
@@ -1445,9 +1487,6 @@ public class RetailInvestorAI implements Trader {
 
         // 檢查持股是否足夠
         if (hold < amount) {
-            if (!autoInputOrderAmount) {
-                showError("持股不足，交易取消");
-            }
             return 0;
         }
 
@@ -1472,11 +1511,8 @@ public class RetailInvestorAI implements Trader {
             }
         } else {
             // 90% 機率使用普通限價單
-            Order sellOrder = Order.createLimitSellOrder(finalPrice, amount, this);
-            trackOrderCreation(sellOrder.getId());
-            executeIntent(orderBook, OrderIntent.limit(OrderSide.SELL,
-                    amount, finalPrice, "retail limit sell"));
-            return amount;
+            return submitTrackedLimitOrder(OrderSide.SELL, amount, finalPrice,
+                    "retail limit sell") ? amount : 0;
         }
     }
 
@@ -1490,40 +1526,7 @@ public class RetailInvestorAI implements Trader {
      * @return 最終決定的價格
      */
     private double 處理賣出價格輸入(int amount, double suggestedPrice, double currentPrice, int hold) {
-        if (!autoInputOrderAmount) {
-            // 手動模式邏輯保持不變
-            String message = String.format(
-                    "散戶 %s 限價賣出\n欲賣出數量: %d 股\n建議價格: %s\n目前市價: %s\n持有股數: %d\n請輸入賣出價格 (或直接確認使用建議價格):",
-                    traderID, amount,
-                    decimalFormat.format(suggestedPrice),
-                    decimalFormat.format(currentPrice),
-                    hold
-            );
-
-            logger.info("AI限價賣出操作：" + message, "RETAIL_INVESTOR_DECISION");
-
-            String inputPrice = JOptionPane.showInputDialog(null, message, decimalFormat.format(suggestedPrice));
-
-            if (inputPrice == null) {
-                return -1; // 表示使用者取消
-            }
-
-            try {
-                if (!inputPrice.trim().isEmpty()) {
-                    inputPrice = inputPrice.replace(",", "");
-                    double parsed = Double.parseDouble(inputPrice);
-                    return orderBook.adjustPriceToUnit(parsed);
-                }
-            } catch (NumberFormatException e) {
-                showError("價格格式錯誤，交易取消");
-                return -1;
-            }
-
-            return orderBook.adjustPriceToUnit(suggestedPrice);
-        } else {
-            // 自動模式 - 增強AI決策能力
-            return 智能決定賣出價格(suggestedPrice, currentPrice);
-        }
+        return 智能決定賣出價格(suggestedPrice, currentPrice);
     }
 
     /**
@@ -1681,10 +1684,6 @@ public class RetailInvestorAI implements Trader {
         ), "RETAIL_INVESTOR_PRICING");
 
         return adjustedPrice;
-    }
-
-    private void showError(String message) {
-        JOptionPane.showMessageDialog(null, message, "錯誤", JOptionPane.ERROR_MESSAGE);
     }
 
     // ========== 工具/輔助函數 ==========
@@ -1845,6 +1844,10 @@ public class RetailInvestorAI implements Trader {
         return initialCash;
     }
 
+    public double getAverageCostPrice() { return averageCostPrice; }
+
+    public double getRealizedPnl() { return realizedPnl; }
+
     /**
      * 買入門檻
      */
@@ -1998,6 +2001,10 @@ public class RetailInvestorAI implements Trader {
         myOrders.addAll(orderBook.getSellOrders().stream()
             .filter(o -> o.getTrader() == this)
             .collect(Collectors.toList()));
+
+        orderAges.retain(myOrders.stream()
+                .map(Order::getId)
+                .collect(Collectors.toSet()));
         
         for (Order order : myOrders) {
             boolean shouldCancel = false;
@@ -2089,5 +2096,15 @@ public class RetailInvestorAI implements Trader {
         if (orderId != null) {
             orderAges.track(orderId);
         }
+    }
+
+    private boolean submitTrackedLimitOrder(OrderSide side, int quantity, double price, String reason) {
+        var result = executeIntent(orderBook, OrderIntent.limit(side, quantity, price, reason));
+        if (result.accepted() && result.submission() != null) {
+            trackOrderCreation(result.submission().orderId());
+            return true;
+        }
+        logger.warn("限價委託提交失敗：" + result.failureReason(), "RETAIL_ORDER_SUBMIT");
+        return false;
     }
 }

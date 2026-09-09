@@ -31,24 +31,23 @@ public final class TechnicalIndicatorSeriesUpdater {
     }
 
     private static void addOrUpdate(XYSeries series, int timeStep, double value, int maxPoints) {
-        int existingIndex = findByX(series, timeStep);
+        int safeLimit = Math.max(1, maxPoints);
+        if (series.getMaximumItemCount() != safeLimit) {
+            series.setMaximumItemCount(safeLimit);
+        }
+
+        int itemCount = series.getItemCount();
+        int existingIndex = -1;
+        if (itemCount > 0 && series.getX(itemCount - 1).intValue() == timeStep) {
+            existingIndex = itemCount - 1;
+        } else if (itemCount > 0) {
+            // XYSeries 在自動排序模式下以 binary search 尋找，避免每個 tick 線性掃描。
+            existingIndex = series.indexOf(timeStep);
+        }
         if (existingIndex >= 0) {
             series.updateByIndex(existingIndex, value);
         } else {
             series.add(timeStep, value);
         }
-        int safeLimit = Math.max(1, maxPoints);
-        while (series.getItemCount() > safeLimit) {
-            series.remove(0);
-        }
-    }
-
-    private static int findByX(XYSeries series, int timeStep) {
-        for (int i = 0; i < series.getItemCount(); i++) {
-            if (series.getX(i).intValue() == timeStep) {
-                return i;
-            }
-        }
-        return -1;
     }
 }

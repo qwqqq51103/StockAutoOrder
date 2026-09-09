@@ -53,7 +53,6 @@ public class OrderBook implements AutoCloseable {
     private volatile Thread publicationThread;
 
     private volatile MatchingMode matchingMode = MatchingMode.TWSE_STRICT;
-    private volatile double liquidityFactor = 1.0;
     private volatile double maxMarketSlippageRatio = 0.10;
 
     public OrderBook(StockMarketModel model) {
@@ -77,14 +76,6 @@ public class OrderBook implements AutoCloseable {
         }
         double tick = getTickSize(price);
         return Math.round(Math.round(price / tick) * tick * 100.0) / 100.0;
-    }
-
-    public double[] calculatePriceRange(double currentPrice, double percentage) {
-        if (!Double.isFinite(currentPrice) || currentPrice <= 0
-                || !Double.isFinite(percentage) || percentage < 0) {
-            throw new IllegalArgumentException("Invalid price range input");
-        }
-        return new double[]{currentPrice * (1 - percentage), currentPrice * (1 + percentage)};
     }
 
     public void submitBuyOrder(Order order, double currentPrice) {
@@ -342,9 +333,6 @@ public class OrderBook implements AutoCloseable {
     public ExecutionResult marketSell(Trader trader, int quantity) {
         ensureOpen();
         validateMarketRequest(trader, quantity);
-        if (trader.getAccount().snapshot().availableStocks() < quantity) {
-            return new ExecutionResult(quantity, 0, 0, 0, "insufficient stocks");
-        }
         List<CommittedTrade> trades = new ArrayList<>();
         CompletableFuture<Void> publication = CompletableFuture.completedFuture(null);
         int filled = 0;
@@ -353,6 +341,9 @@ public class OrderBook implements AutoCloseable {
         engineLock.lock();
         try {
             ensureOpen();
+            if (trader.getAccount().snapshot().availableStocks() < quantity) {
+                return new ExecutionResult(quantity, 0, 0, 0, "insufficient stocks");
+            }
             double reference = modelStockPriceOrBest(true);
             double minimumPrice = reference * (1 - maxMarketSlippageRatio);
             while (filled < quantity && !buyLevels.isEmpty()) {
@@ -442,15 +433,15 @@ public class OrderBook implements AutoCloseable {
         tradeListeners.remove(listener);
     }
 
-    public List<Order> getBuyOrders() { return snapshotOrders(buyLevels); }
-    public List<Order> getSellOrders() { return snapshotOrders(sellLevels); }
+    public List<Order> getBuyOrders() { return snapshotOrders(buyLevels, Integer.MAX_VALUE); }
+    public List<Order> getSellOrders() { return snapshotOrders(sellLevels, Integer.MAX_VALUE); }
 
     public List<Order> getTopBuyOrders(int count) {
-        return getBuyOrders().stream().limit(validCount(count)).collect(Collectors.toList());
+        return snapshotOrders(buyLevels, validCount(count));
     }
 
     public List<Order> getTopSellOrders(int count) {
-        return getSellOrders().stream().limit(validCount(count)).collect(Collectors.toList());
+        return snapshotOrders(sellLevels, validCount(count));
     }
 
     public List<Order> getBuyOrdersByTraderType(String type) {
@@ -477,6 +468,26 @@ public class OrderBook implements AutoCloseable {
         return sumVolume(sellLevels, order -> Math.abs(order.getPrice() - targetPrice) <= tolerance);
     }
 
+    public OrderBookVolumeSnapshot getVolumesAtPrices(
+            double[] buyPrices, double[] sellPrices, double tolerance) {
+        if (buyPrices == null || sellPrices == null) {
+            throw new IllegalArgumentException("Price arrays are required");
+        }
+        if (!Double.isFinite(tolerance) || tolerance < 0) {
+            throw new IllegalArgumentException("Tolerance must be finite and non-negative");
+        }
+        double[] buyTargets = buyPrices.clone();
+        double[] sellTargets = sellPrices.clone();
+        engineLock.lock();
+        try {
+            return new OrderBookVolumeSnapshot(
+                    volumesAtPricesLocked(buyLevels, buyTargets, tolerance),
+                    volumesAtPricesLocked(sellLevels, sellTargets, tolerance));
+        } finally {
+            engineLock.unlock();
+        }
+    }
+
     public OrderBookSnapshot snapshot() {
         engineLock.lock();
         try {
@@ -493,16 +504,6 @@ public class OrderBook implements AutoCloseable {
     }
 
     public MatchingMode getMatchingMode() { return matchingMode; }
-
-    /** Compatibility adapter; matching mode randomization remains disabled. */
-    public void setRandomModeSwitching(boolean useRandom, double probability) { }
-
-    public void setLiquidityFactor(double factor) {
-        if (!Double.isFinite(factor) || factor <= 0) {
-            throw new IllegalArgumentException("Liquidity factor must be positive");
-        }
-        liquidityFactor = factor;
-    }
 
     public double getMaxMarketSlippageRatio() { return maxMarketSlippageRatio; }
 
@@ -651,15 +652,40 @@ public class OrderBook implements AutoCloseable {
         return levels.isEmpty() ? null : levels.firstEntry().getValue().peekFirst();
     }
 
-    private List<Order> snapshotOrders(NavigableMap<Double, Deque<Order>> levels) {
+    private List<Order> snapshotOrders(NavigableMap<Double, Deque<Order>> levels, int maximumCount) {
+        if (maximumCount == 0) return List.of();
         engineLock.lock();
         try {
-            List<Order> result = new ArrayList<>();
-            levels.values().forEach(queue -> queue.forEach(order -> result.add(order.detachedCopy())));
+            List<Order> result = new ArrayList<>(Math.min(maximumCount, ordersById.size()));
+            outer:
+            for (Deque<Order> queue : levels.values()) {
+                for (Order order : queue) {
+                    result.add(order.detachedCopy());
+                    if (result.size() == maximumCount) break outer;
+                }
+            }
             return List.copyOf(result);
         } finally {
             engineLock.unlock();
         }
+    }
+
+    private static int[] volumesAtPricesLocked(
+            NavigableMap<Double, Deque<Order>> levels, double[] targetPrices, double tolerance) {
+        int[] result = new int[targetPrices.length];
+        for (Map.Entry<Double, Deque<Order>> entry : levels.entrySet()) {
+            int levelVolume = 0;
+            for (Order order : entry.getValue()) {
+                levelVolume += order.getVolume();
+            }
+            for (int i = 0; i < targetPrices.length; i++) {
+                double target = targetPrices[i];
+                if (Double.isFinite(target) && Math.abs(entry.getKey() - target) <= tolerance) {
+                    result[i] += levelVolume;
+                }
+            }
+        }
+        return result;
     }
 
     private int sumVolume(NavigableMap<Double, Deque<Order>> levels, Predicate<Order> filter) {

@@ -91,8 +91,6 @@ public class Transaction {
     private double price;
     private int volume;
     private long timestamp;
-    private int buyOrderRemainingVolume;
-    private int sellOrderRemainingVolume;
     private String matchingMode;
     private boolean buyerInitiated;
 
@@ -111,7 +109,6 @@ public class Transaction {
     private int actualVolume;                   // 實際成交量
     private boolean fullyFilled;                // 是否完全成交
     private String failureReason;               // 失敗或部分成交原因
-    private int depthLevels = 0;                // 深度層數
     private long executionStartTime;            // 執行開始時間
     private long executionEndTime;              // 執行結束時間
 
@@ -137,7 +134,6 @@ public class Transaction {
         this.buyOrder = buyOrder;
         this.sellOrder = sellOrder;
         this.price = price;
-        this.depthLevels = 1; // 限價單通常只涉及一個價格層級
         this.volume = volume;
         this.timestamp = timestamp;
 
@@ -200,13 +196,10 @@ public class Transaction {
         this.actualVolume = 0;
         this.fullyFilled = false;
         this.price = estimatedPrice; // 初始設置為預估價格
-        this.depthLevels = 0; // 初始化為0，隨著填單增加
         this.volume = 0; // 將在填單時累計
         this.averagePrice = estimatedPrice;
         this.slippage = 0.0;
         this.slippagePercentage = 0.0;
-        this.buyOrderRemainingVolume = 0;
-        this.sellOrderRemainingVolume = 0;
 
         // 設置買方發起標誌
         this.buyerInitiated = "MARKET_BUY".equals(orderType);
@@ -401,14 +394,6 @@ public class Transaction {
 
     public long getTimestamp() {
         return timestamp;
-    }
-
-    public int getBuyOrderRemainingVolume() {
-        return buyOrderRemainingVolume;
-    }
-
-    public int getSellOrderRemainingVolume() {
-        return sellOrderRemainingVolume;
     }
 
     public String getMatchingMode() {

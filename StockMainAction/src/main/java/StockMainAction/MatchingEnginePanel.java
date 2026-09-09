@@ -3,7 +3,6 @@ package StockMainAction;
 import javax.swing.*;
 import javax.swing.border.TitledBorder;
 import java.awt.*;
-import java.awt.event.ActionListener;
 import StockMainAction.model.core.MatchingMode;
 
 /**
@@ -11,8 +10,6 @@ import StockMainAction.model.core.MatchingMode;
  */
 public class MatchingEnginePanel extends JPanel {
 
-    private JComboBox<MatchingMode> matchingModeComboBox;
-    private JButton applyButton;
     private JLabel currentModeLabel;
     private JTextArea descriptionArea;
 
@@ -36,15 +33,9 @@ public class MatchingEnginePanel extends JPanel {
         currentModeLabel.setFont(currentModeLabel.getFont().deriveFont(Font.BOLD));
         currentPanel.add(currentModeLabel);
 
-        // 2. 撮合模式選擇
+        // 2. 固定撮合模式
         JPanel modePanel = new JPanel(new FlowLayout(FlowLayout.LEFT));
-        modePanel.add(new JLabel("撮合模式:"));
-        matchingModeComboBox = new JComboBox<>(MatchingMode.values());
-        applyButton = new JButton("應用");
-        matchingModeComboBox.setEnabled(false);
-        applyButton.setVisible(false);
-        modePanel.add(matchingModeComboBox);
-        modePanel.add(applyButton);
+        modePanel.add(new JLabel("撮合模式：台股連續撮合（價格時間優先）"));
 
         // 3. 說明提示（取代原先永久禁用的隨機/流動性控件）
         JPanel notePanel = new JPanel(new FlowLayout(FlowLayout.LEFT));
@@ -74,9 +65,6 @@ public class MatchingEnginePanel extends JPanel {
         // 更新描述文字
         updateDescription();
 
-        // 監聽模式選擇變化
-        matchingModeComboBox.addActionListener(e -> updateDescription());
-
         // 添加到主面板
         add(mainPanel, BorderLayout.NORTH);
         add(descScrollPane, BorderLayout.CENTER);
@@ -87,10 +75,7 @@ public class MatchingEnginePanel extends JPanel {
      * 根據選擇的撮合模式更新描述文字
      */
     private void updateDescription() {
-        MatchingMode selectedMode = (MatchingMode) matchingModeComboBox.getSelectedItem();
-        if (selectedMode != null) {
-            descriptionArea.setText(getDescriptionForMode(selectedMode));
-        }
+        descriptionArea.setText(getDescriptionForMode(MatchingMode.TWSE_STRICT));
     }
 
     /**
@@ -132,32 +117,9 @@ public class MatchingEnginePanel extends JPanel {
     }
 
     /**
-     * 設置應用按鈕的動作監聽器
-     */
-    public void setApplyButtonListener(ActionListener listener) {
-        applyButton.addActionListener(listener);
-    }
-
-    /**
-     * 獲取當前選擇的撮合模式
-     */
-    public MatchingMode getSelectedMatchingMode() {
-        return (MatchingMode) matchingModeComboBox.getSelectedItem();
-    }
-
-    /**
      * 更新當前撮合模式顯示
      */
     public void updateCurrentMode(MatchingMode mode) {
         currentModeLabel.setText("當前撮合模式: " + mode.toString());
     }
-
-    /** 隨機切換已移除，固定回傳 false */
-    public boolean isRandomModeSwitchingEnabled() { return false; }
-
-    /** 隨機切換已移除，固定回傳 0 */
-    public double getRandomModeSwitchingProbability() { return 0.0; }
-
-    /** 流動性滑桿已移除，固定回傳中性值 1.0 */
-    public double getLiquidityFactor() { return 1.0; }
 }

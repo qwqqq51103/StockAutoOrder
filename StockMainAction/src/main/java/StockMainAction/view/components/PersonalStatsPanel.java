@@ -17,6 +17,8 @@ import java.util.concurrent.TimeUnit;
  */
 public class PersonalStatsPanel extends JPanel implements AutoCloseable {
 
+    private static final int MAX_DISPLAYED_TRADES = 500;
+
     // 統計顯示標籤
     private JLabel totalProfitLabel;
     private JLabel todayProfitLabel;
@@ -303,60 +305,36 @@ public class PersonalStatsPanel extends JPanel implements AutoCloseable {
      * 更新統計顯示
      */
     public void updateStatistics(PersonalStatistics stats) {
-        // [PERF] 將重計算/格式化移出 EDT
-        executor.submit(() -> {
-            final String totalProfit = String.format("%.2f", stats.getTotalProfitLoss());
-            final String todayProfit = String.format("%.2f", stats.getTodayProfitLoss());
-            final String pv = String.format("%.2f", stats.getCurrentPortfolioValue());
-            final String rr = String.format("%.2f%%", stats.getReturnRate());
-            final String wr = String.format("%.1f%%", stats.getWinRate());
-            final String tt = String.valueOf(stats.getTotalTrades());
-            final String mdd = String.format("%.2f%%", stats.getMaxDrawdown());
-            final String avg = String.format("%.2f", stats.getAvgProfitPerTrade());
-            // [FIX] 單筆最大獲利/虧損
-            final String mp = String.format("%.2f", stats.getMaxSingleProfit());
-            final String ml = String.format("%.2f", stats.getMaxSingleLoss());
-            final Color profitColor = stats.getTotalProfitLoss() >= 0 ? new Color(0, 150, 0) : Color.RED;
-            final Color todayColor = stats.getTodayProfitLoss() >= 0 ? new Color(0, 150, 0) : Color.RED;
-
-            SwingUtilities.invokeLater(() -> {
-                totalProfitLabel.setText(totalProfit);
-                todayProfitLabel.setText(todayProfit);
-                portfolioValueLabel.setText(pv);
-                returnRateLabel.setText(rr);
-                winRateLabel.setText(wr);
-                totalTradesLabel.setText(tt);
-                maxDrawdownLabel.setText(mdd);
-                avgProfitLabel.setText(avg);
-                maxProfitLabel.setText(mp);
-                maxLossLabel.setText(ml);
-                totalProfitLabel.setForeground(profitColor);
-                todayProfitLabel.setForeground(todayColor);
-                updateDetailsArea(stats);
-                updateTradeHistory(stats);
+        Runnable captureUiSelection = () -> {
+            PersonalStatistics.StatsPeriod period
+                    = (PersonalStatistics.StatsPeriod) periodComboBox.getSelectedItem();
+            executor.submit(() -> {
+                PanelSnapshot snapshot = PanelSnapshot.from(stats, period);
+                SwingUtilities.invokeLater(() -> applySnapshot(snapshot));
             });
-        });
+        };
+        if (SwingUtilities.isEventDispatchThread()) {
+            captureUiSelection.run();
+        } else {
+            SwingUtilities.invokeLater(captureUiSelection);
+        }
     }
 
-    /**
-     * 更新詳細統計區域
-     */
-    private void updateDetailsArea(PersonalStatistics stats) {
-        StringBuilder details = new StringBuilder();
-        details.append("=== 詳細統計 ===\n");
-        details.append(String.format("初始資金: %.2f\n", stats.getInitialCash()));
-        details.append(String.format("當前現金: %.2f\n", stats.getCurrentCash()));
-        details.append(String.format("當前持股: %d股\n", stats.getCurrentHoldings()));
-        details.append(String.format("平均成本價: %.2f\n", stats.getAvgCostPrice()));
-        details.append(String.format("獲利交易: %d筆\n", stats.getWinningTrades()));
-        details.append(String.format("虧損交易: %d筆\n", stats.getLosingTrades()));
-        details.append(String.format("盈虧比: %.2f\n", stats.getPayoffRatio()));
-        details.append(String.format("平均持倉: %.1f 分鐘\n", stats.getAverageHoldingMinutes()));
-        details.append(String.format("單筆最大獲利: %.2f\n", stats.getMaxSingleProfit()));
-        details.append(String.format("單筆最大虧損: %.2f\n", stats.getMaxSingleLoss()));
-        details.append("風險提示: ").append(stats.getTradeIntensityWarning()).append("\n");
-
-        detailsArea.setText(details.toString());
+    private void applySnapshot(PanelSnapshot snapshot) {
+        totalProfitLabel.setText(snapshot.totalProfit);
+        todayProfitLabel.setText(snapshot.todayProfit);
+        portfolioValueLabel.setText(snapshot.portfolioValue);
+        returnRateLabel.setText(snapshot.returnRate);
+        winRateLabel.setText(snapshot.winRate);
+        totalTradesLabel.setText(snapshot.totalTrades);
+        maxDrawdownLabel.setText(snapshot.maxDrawdown);
+        avgProfitLabel.setText(snapshot.avgProfit);
+        maxProfitLabel.setText(snapshot.maxProfit);
+        maxLossLabel.setText(snapshot.maxLoss);
+        totalProfitLabel.setForeground(snapshot.profitColor);
+        todayProfitLabel.setForeground(snapshot.todayColor);
+        detailsArea.setText(snapshot.details);
+        applyTradeHistory(snapshot.records);
     }
 
     /**
@@ -368,20 +346,89 @@ public class PersonalStatsPanel extends JPanel implements AutoCloseable {
         }
     }
 
-    private void updateTradeHistory(PersonalStatistics stats) {
-        SwingUtilities.invokeLater(() -> {
-            historyListModel.clear();
-
-            PersonalStatistics.StatsPeriod selectedPeriod
-                    = (PersonalStatistics.StatsPeriod) periodComboBox.getSelectedItem();
-
-            List<PersonalStatistics.TradeRecord> records = stats.getTradesByPeriod(selectedPeriod);
-
-            // 按時間倒序顯示（最新的在前）
-            for (int i = records.size() - 1; i >= 0; i--) {
-                historyListModel.addElement(records.get(i));
+    private void applyTradeHistory(List<PersonalStatistics.TradeRecord> records) {
+        int shared = Math.min(historyListModel.size(), records.size());
+        for (int i = 0; i < shared; i++) {
+            if (historyListModel.get(i) != records.get(i)) {
+                historyListModel.set(i, records.get(i));
             }
-        });
+        }
+        while (historyListModel.size() > records.size()) {
+            historyListModel.remove(historyListModel.size() - 1);
+        }
+        for (int i = shared; i < records.size(); i++) {
+            historyListModel.addElement(records.get(i));
+        }
+    }
+
+    private static final class PanelSnapshot {
+        private final String totalProfit;
+        private final String todayProfit;
+        private final String portfolioValue;
+        private final String returnRate;
+        private final String winRate;
+        private final String totalTrades;
+        private final String maxDrawdown;
+        private final String avgProfit;
+        private final String maxProfit;
+        private final String maxLoss;
+        private final Color profitColor;
+        private final Color todayColor;
+        private final String details;
+        private final List<PersonalStatistics.TradeRecord> records;
+
+        private PanelSnapshot(String totalProfit, String todayProfit, String portfolioValue,
+                String returnRate, String winRate, String totalTrades, String maxDrawdown,
+                String avgProfit, String maxProfit, String maxLoss, Color profitColor,
+                Color todayColor, String details, List<PersonalStatistics.TradeRecord> records) {
+            this.totalProfit = totalProfit;
+            this.todayProfit = todayProfit;
+            this.portfolioValue = portfolioValue;
+            this.returnRate = returnRate;
+            this.winRate = winRate;
+            this.totalTrades = totalTrades;
+            this.maxDrawdown = maxDrawdown;
+            this.avgProfit = avgProfit;
+            this.maxProfit = maxProfit;
+            this.maxLoss = maxLoss;
+            this.profitColor = profitColor;
+            this.todayColor = todayColor;
+            this.details = details;
+            this.records = records;
+        }
+
+        private static PanelSnapshot from(PersonalStatistics stats,
+                PersonalStatistics.StatsPeriod period) {
+            double totalProfitValue = stats.getTotalProfitLoss();
+            double todayProfitValue = stats.getTodayProfitLoss();
+            double maxProfitValue = stats.getMaxSingleProfit();
+            double maxLossValue = stats.getMaxSingleLoss();
+            String details = String.format(
+                    "=== 詳細統計 ===%n"
+                    + "初始資金: %.2f%n當前現金: %.2f%n當前持股: %d股%n"
+                    + "平均成本價: %.2f%n獲利交易: %d筆%n虧損交易: %d筆%n"
+                    + "盈虧比: %.2f%n平均持倉: %.1f 分鐘%n"
+                    + "單筆最大獲利: %.2f%n單筆最大虧損: %.2f%n風險提示: %s%n",
+                    stats.getInitialCash(), stats.getCurrentCash(), stats.getCurrentHoldings(),
+                    stats.getAvgCostPrice(), stats.getWinningTrades(), stats.getLosingTrades(),
+                    stats.getPayoffRatio(), stats.getAverageHoldingMinutes(), maxProfitValue,
+                    maxLossValue, stats.getTradeIntensityWarning());
+            return new PanelSnapshot(
+                    String.format("%.2f", totalProfitValue),
+                    String.format("%.2f", todayProfitValue),
+                    String.format("%.2f", stats.getCurrentPortfolioValue()),
+                    String.format("%.2f%%", stats.getReturnRate()),
+                    String.format("%.1f%%", stats.getWinRate()),
+                    String.valueOf(stats.getTotalTrades()),
+                    String.format("%.2f%%", stats.getMaxDrawdown()),
+                    String.format("%.2f", stats.getAvgProfitPerTrade()),
+                    String.format("%.2f", maxProfitValue),
+                    String.format("%.2f", maxLossValue),
+                    totalProfitValue >= 0 ? new Color(0, 150, 0) : Color.RED,
+                    todayProfitValue >= 0 ? new Color(0, 150, 0) : Color.RED,
+                    details,
+                    stats.getRecentTradesByPeriod(period, MAX_DISPLAYED_TRADES));
+        }
     }
 
     // Setter

@@ -6,7 +6,6 @@ import StockMainAction.model.core.OrderBook;
 import StockMainAction.model.core.Stock;
 import StockMainAction.model.core.OrderSide;
 import StockMainAction.model.strategy.OrderIntent;
-import StockMainAction.StockMarketSimulation;
 import StockMainAction.model.user.UserAccount;
 import java.util.List;
 import java.util.Random;
@@ -25,7 +24,6 @@ public class MarketBehavior implements Trader {
     private double longTermMeanPrice;    // 長期平均價格
     private int timeStep = 0;           // 時間步長，用於模擬時間因素
     private UserAccount account;
-    private StockMarketSimulation simulation; // 引用模擬實例
     private StockMarketModel model;
     private final OrderBook orderBook;
     private static final MarketLogger logger = MarketLogger.getInstance();

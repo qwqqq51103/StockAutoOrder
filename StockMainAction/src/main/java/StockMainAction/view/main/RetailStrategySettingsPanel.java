@@ -27,7 +27,7 @@ import java.util.function.Consumer;
 public class RetailStrategySettingsPanel extends JPanel {
     private final JComboBox<String> logicCombo;
     private final JSpinner riskPctSpinner;
-    private final JSpinner randomPctSpinner;
+    private final JSpinner opportunityEventsSpinner;
     private final JSpinner spreadPctSpinner;
     private final JSpinner rsiBuySpinner;
     private final JSpinner rsiSellSpinner;
@@ -51,7 +51,7 @@ public class RetailStrategySettingsPanel extends JPanel {
 
         logicCombo = new JComboBox<>(new String[]{"混合(預設)", "趨勢追隨", "均值回歸", "保守"});
         riskPctSpinner = new JSpinner(new SpinnerNumberModel(3.0, 0.1, 50.0, 0.1));
-        randomPctSpinner = new JSpinner(new SpinnerNumberModel(0.5, 0.0, 20.0, 0.1));
+        opportunityEventsSpinner = new JSpinner(new SpinnerNumberModel(5.0, 0.0, 60.0, 0.5));
         spreadPctSpinner = new JSpinner(new SpinnerNumberModel(0.8, 0.0, 5.0, 0.1));
         rsiBuySpinner = new JSpinner(new SpinnerNumberModel(30.0, 1.0, 50.0, 1.0));
         rsiSellSpinner = new JSpinner(new SpinnerNumberModel(70.0, 50.0, 99.0, 1.0));
@@ -63,7 +63,7 @@ public class RetailStrategySettingsPanel extends JPanel {
         int row = 0;
         addConfigRow(configPanel, constraints, row++, "模型", logicCombo);
         addConfigRow(configPanel, constraints, row++, "風險/單筆(%)", riskPctSpinner);
-        addConfigRow(configPanel, constraints, row++, "隨機交易(%)", randomPctSpinner);
+        addConfigRow(configPanel, constraints, row++, "全市場積極事件(筆/分)", opportunityEventsSpinner);
         addConfigRow(configPanel, constraints, row++, "價差上限(%)", spreadPctSpinner);
         addConfigRow(configPanel, constraints, row++, "RSI 買入門檻(<=)", rsiBuySpinner);
         addConfigRow(configPanel, constraints, row++, "RSI 賣出門檻(>=)", rsiSellSpinner);
@@ -100,6 +100,7 @@ public class RetailStrategySettingsPanel extends JPanel {
                 "提示：\n" +
                 "- 趨勢追隨：較少抄底（RSI 買入可能被弱化），更依賴趨勢/動能確認。\n" +
                 "- 均值回歸：較依賴 RSI 超買超賣與回到均線附近。\n" +
+                "- 全市場積極事件：依每分鐘總筆數分配，不會因散戶數或模擬速度而線性暴增。\n" +
                 "- 價差上限：越小越保守，避免在流動性差時被滑價磨損。\n"
         );
         help.setEditable(false);
@@ -117,7 +118,7 @@ public class RetailStrategySettingsPanel extends JPanel {
         return new RetailStrategyConfig(
                 selectedModel(),
                 doubleValue(riskPctSpinner) / 100.0,
-                doubleValue(randomPctSpinner) / 100.0,
+                doubleValue(opportunityEventsSpinner),
                 doubleValue(spreadPctSpinner) / 100.0,
                 doubleValue(rsiBuySpinner),
                 doubleValue(rsiSellSpinner),
@@ -131,7 +132,7 @@ public class RetailStrategySettingsPanel extends JPanel {
         RetailStrategyConfig value = config == null ? RetailStrategyConfig.defaults() : config;
         logicCombo.setSelectedItem(labelFor(value.model));
         riskPctSpinner.setValue(value.riskPerTrade * 100.0);
-        randomPctSpinner.setValue(value.randomTradeProb * 100.0);
+        opportunityEventsSpinner.setValue(value.opportunityEventsPerMinute);
         spreadPctSpinner.setValue(value.spreadLimitRatio * 100.0);
         rsiBuySpinner.setValue(value.rsiBuy);
         rsiSellSpinner.setValue(value.rsiSell);

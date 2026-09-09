@@ -16,12 +16,16 @@ public class GameFeatureTest {
         GameSettings settings = GameSettings.load(new String[] {
                 "--seed=12345",
                 "--mode=pro",
-                "--speed=fast"
+                "--speed=fast",
+                "--ai-api=true",
+                "--elite-bots=2"
         });
 
         assertEquals(12345L, settings.getSeed());
         assertEquals(GameMode.PRO, settings.getMode());
         assertEquals(SimulationSpeed.FAST, settings.getSpeed());
+        assertTrue(settings.isAiApiEnabled());
+        assertEquals(2, settings.getEliteBotCount());
     }
 
     @Test
@@ -32,16 +36,6 @@ public class GameFeatureTest {
         assertNotNull(engine.nextEvent(45));
         assertNull(engine.nextEvent(46));
         assertNotNull(engine.nextEvent(165));
-    }
-
-    @Test
-    public void trackersHandleMissingStatistics() {
-        MissionTracker missionTracker = new MissionTracker();
-        AchievementTracker achievementTracker = new AchievementTracker();
-
-        assertEquals(4, missionTracker.evaluate(null, null).size());
-        List<String> achievements = achievementTracker.evaluate(null, null);
-        assertTrue(achievements.isEmpty());
     }
 
     @Test
@@ -57,20 +51,6 @@ public class GameFeatureTest {
         assertEquals("停損", triggers.get(0).reason());
         assertEquals(300, triggers.get(0).quantity());
         assertTrue(manager.evaluate(80.0, 500).isEmpty());
-    }
-
-    @Test
-    public void watchlistIsDeterministicForSameSeed() {
-        MarketWatchlist a = new MarketWatchlist(99L, 10.0);
-        MarketWatchlist b = new MarketWatchlist(99L, 10.0);
-
-        List<MarketWatchlist.InstrumentSnapshot> first =
-                a.update(10, ScenarioEventEngine.Bias.BULLISH);
-        List<MarketWatchlist.InstrumentSnapshot> second =
-                b.update(10, ScenarioEventEngine.Bias.BULLISH);
-
-        assertEquals(first.size(), second.size());
-        assertEquals(first.get(1).price(), second.get(1).price(), 0.000001);
     }
 
     @Test

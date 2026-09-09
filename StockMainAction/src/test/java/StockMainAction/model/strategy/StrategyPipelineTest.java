@@ -35,6 +35,7 @@ public class StrategyPipelineTest {
 
         assertTrue(result.accepted());
         assertTrue(result.submission().accepted());
+        assertEquals(book.snapshot().buys().get(0).id(), result.submission().orderId());
         assertEquals(2_000, trader.getAccount().snapshot().frozenCashCents());
         assertEquals(1, book.snapshot().buys().size());
     }

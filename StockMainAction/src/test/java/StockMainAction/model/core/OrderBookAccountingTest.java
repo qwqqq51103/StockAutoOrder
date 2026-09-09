@@ -83,6 +83,50 @@ public class OrderBookAccountingTest {
     }
 
     @Test
+    public void topOrdersPreservePriceTimePriorityWithoutReturningTheWholeBook() {
+        OrderBook book = new OrderBook(null);
+        TestTrader buyer = new TestTrader("buyer", 10_000, 0);
+        Order firstAtBest = Order.createLimitBuyOrder(101, 1, buyer);
+        Order secondAtBest = Order.createLimitBuyOrder(101, 2, buyer);
+        Order worse = Order.createLimitBuyOrder(100, 3, buyer);
+        book.submitBuyOrder(firstAtBest, 100);
+        book.submitBuyOrder(secondAtBest, 100);
+        book.submitBuyOrder(worse, 100);
+
+        List<Order> top = book.getTopBuyOrders(2);
+
+        assertEquals(2, top.size());
+        assertEquals(firstAtBest.getId(), top.get(0).getId());
+        assertEquals(secondAtBest.getId(), top.get(1).getId());
+        assertTrue(book.getTopBuyOrders(0).isEmpty());
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void topOrdersRejectNegativeCount() {
+        new OrderBook(null).getTopSellOrders(-1);
+    }
+
+    @Test
+    public void volumeSnapshotAggregatesBothSidesUnderOneContract() {
+        OrderBook book = new OrderBook(null);
+        TestTrader buyer = new TestTrader("buyer", 10_000, 0);
+        TestTrader seller = new TestTrader("seller", 0, 10);
+        book.submitBuyOrder(Order.createLimitBuyOrder(100, 2, buyer), 100);
+        book.submitBuyOrder(Order.createLimitBuyOrder(100, 3, buyer), 100);
+        book.submitSellOrder(Order.createLimitSellOrder(101, 4, seller), 100);
+        book.submitSellOrder(Order.createLimitSellOrder(102, 1, seller), 100);
+
+        OrderBookVolumeSnapshot snapshot = book.getVolumesAtPrices(
+                new double[]{100, 99}, new double[]{101, 102}, 0);
+
+        assertArrayEquals(new int[]{5, 0}, snapshot.buyVolumes());
+        assertArrayEquals(new int[]{4, 1}, snapshot.sellVolumes());
+        int[] returned = snapshot.buyVolumes();
+        returned[0] = 999;
+        assertArrayEquals(new int[]{5, 0}, snapshot.buyVolumes());
+    }
+
+    @Test
     public void marketOrderReturnsActualPartialFill() {
         OrderBook book = new OrderBook(null);
         TestTrader buyer = new TestTrader("buyer", 1_000, 0);

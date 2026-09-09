@@ -7,6 +7,43 @@ import org.junit.Test;
 
 public class UiUpdateCoordinatorTest {
     @Test
+    public void closeDuringBatchCancelsRemainingWork() throws Exception {
+        UiUpdateCoordinator coordinator = new UiUpdateCoordinator(1_000);
+        AtomicInteger executions = new AtomicInteger();
+        try {
+            SwingUtilities.invokeAndWait(() -> {
+                coordinator.submit("close", coordinator::close);
+                coordinator.submit("price", executions::incrementAndGet);
+                coordinator.flush();
+            });
+            assertEquals(0, executions.get());
+        } finally {
+            coordinator.close();
+        }
+    }
+
+    @Test
+    public void continuousInputStillFlushesOnEdt() throws Exception {
+        UiUpdateCoordinator coordinator = new UiUpdateCoordinator(80);
+        java.util.concurrent.CountDownLatch updated = new java.util.concurrent.CountDownLatch(1);
+        javax.swing.Timer producer = new javax.swing.Timer(5,
+                event -> coordinator.submit("price", () -> {
+                    org.junit.Assert.assertTrue(SwingUtilities.isEventDispatchThread());
+                    updated.countDown();
+                }));
+        try {
+            SwingUtilities.invokeAndWait(producer::start);
+            org.junit.Assert.assertTrue("UI updates were starved by continuous input",
+                    updated.await(2, java.util.concurrent.TimeUnit.SECONDS));
+        } finally {
+            SwingUtilities.invokeAndWait(() -> {
+                producer.stop();
+                coordinator.close();
+            });
+        }
+    }
+
+    @Test
     public void keepsOnlyLatestUpdatePerKeyAndFlushesOnEdt() throws Exception {
         UiUpdateCoordinator coordinator = new UiUpdateCoordinator(1_000);
         AtomicInteger value = new AtomicInteger();

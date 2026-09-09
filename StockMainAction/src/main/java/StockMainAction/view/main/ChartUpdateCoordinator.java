@@ -14,7 +14,7 @@ public final class ChartUpdateCoordinator implements AutoCloseable {
     private final Timer timer;
     private final AtomicBoolean dispatchPending = new AtomicBoolean();
     private boolean dirty;
-    private boolean closed;
+    private volatile boolean closed;
 
     public ChartUpdateCoordinator(int delayMillis) {
         timer = new Timer(delayMillis, event -> flush());
@@ -22,11 +22,15 @@ public final class ChartUpdateCoordinator implements AutoCloseable {
     }
 
     public void register(JFreeChart chart) {
-        if (chart != null && !closed) charts.add(chart);
+        synchronized (charts) {
+            if (chart != null && !closed) charts.add(chart);
+        }
     }
 
     public void unregister(JFreeChart chart) {
-        charts.remove(chart);
+        synchronized (charts) {
+            charts.remove(chart);
+        }
     }
 
     public void requestFlush() {
@@ -42,9 +46,10 @@ public final class ChartUpdateCoordinator implements AutoCloseable {
     }
 
     private void armTimer() {
-            if (closed || charts.isEmpty()) return;
-            dirty = true;
-            timer.restart();
+        if (closed || registeredChartCount() == 0) return;
+        dirty = true;
+        // Throttle from the first request; continuous input must not postpone painting.
+        if (!timer.isRunning()) timer.start();
     }
 
     public void setDelay(int delayMillis) {
@@ -55,21 +60,39 @@ public final class ChartUpdateCoordinator implements AutoCloseable {
     }
 
     public int registeredChartCount() {
-        return charts.size();
+        synchronized (charts) {
+            return charts.size();
+        }
     }
 
     private void flush() {
         if (!dirty || closed) return;
         dirty = false;
-        for (JFreeChart chart : Set.copyOf(charts)) chart.fireChartChanged();
+        JFreeChart[] snapshot;
+        synchronized (charts) {
+            snapshot = charts.toArray(new JFreeChart[0]);
+        }
+        for (JFreeChart chart : snapshot) {
+            synchronized (charts) {
+                if (closed) return;
+                if (!charts.contains(chart)) continue;
+            }
+            // Listeners may unregister another chart or close this coordinator.
+            // Never hold the registry lock while invoking application callbacks.
+            chart.fireChartChanged();
+        }
     }
 
     @Override
     public void close() {
-        closed = true;
-        dirty = false;
-        charts.clear();
-        runOnEdt(timer::stop);
+        synchronized (charts) {
+            closed = true;
+            charts.clear();
+        }
+        runOnEdt(() -> {
+            dirty = false;
+            timer.stop();
+        });
     }
 
     private static void runOnEdt(Runnable task) {

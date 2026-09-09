@@ -11,7 +11,6 @@ import StockMainAction.model.strategy.SignalAction;
 import StockMainAction.model.strategy.StrategyExecutionResult;
 import StockMainAction.model.strategy.StrategyPipeline;
 import StockMainAction.model.strategy.TradingSignal;
-import StockMainAction.StockMarketSimulation;
 import StockMainAction.model.user.UserAccount;
 import StockMainAction.util.logging.MarketLogger;
 import java.util.Random;
@@ -27,13 +26,9 @@ public class PersonalAI extends RetailInvestorAI {
     // 同理，自行加一個個人戶的 takeProfitPrice
     private Double personalTakeProfitPrice = null;
 
-    private StockMarketSimulation simulation;
     private OrderBook orderBook; // 亦可在 makeDecision 時指定
     private Stock stock;  // 股票實例
     private StockMarketModel model;
-
-    // 標記：個人戶不使用自動撤單
-    private boolean disableAutoCancellation = true;
 
     private static final MarketLogger logger = MarketLogger.getInstance();
     

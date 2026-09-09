@@ -4,6 +4,7 @@ import org.jfree.data.xy.XYSeries;
 
 import javax.swing.SwingUtilities;
 import java.util.function.Consumer;
+import java.util.function.BooleanSupplier;
 
 /**
  * Testable chart-data lifecycle bridge used by MainView.
@@ -27,7 +28,19 @@ public final class MainViewChartLifecycle {
             int maxPoints,
             Runnable flush,
             Consumer<Exception> failureHandler) {
+        updateIndicatorTripleOnEdt(timeStep, first, second, third,
+                firstSeries, secondSeries, thirdSeries, maxPoints, flush, failureHandler, () -> true);
+    }
+
+    public static void updateIndicatorTripleOnEdt(
+            int timeStep, double first, double second, double third,
+            XYSeries firstSeries, XYSeries secondSeries, XYSeries thirdSeries,
+            int maxPoints, Runnable flush, Consumer<Exception> failureHandler,
+            BooleanSupplier active) {
+        if (!active.getAsBoolean()) return;
         Runnable update = () -> {
+            // Recheck on EDT: the window may have closed while this task was queued.
+            if (!active.getAsBoolean()) return;
             try {
                 boolean changed = TechnicalIndicatorSeriesUpdater.updateTriple(
                         timeStep,

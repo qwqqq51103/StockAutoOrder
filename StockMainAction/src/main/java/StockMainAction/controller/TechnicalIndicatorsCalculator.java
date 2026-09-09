@@ -9,14 +9,24 @@ import java.util.List;
  */
 public class TechnicalIndicatorsCalculator {
 
-    private List<Double> priceHistory;
-    private List<Double> highHistory;
-    private List<Double> lowHistory;
+    private static final int MAX_HISTORY_SIZE = 1000;
+    private final DoubleRingBuffer priceHistory;
+    private final DoubleRingBuffer highHistory;
+    private final DoubleRingBuffer lowHistory;
 
     // MACD參數
     private int macdShortPeriod = 12;
     private int macdLongPeriod = 26;
     private int macdSignalPeriod = 9;
+    private long validPriceSamples;
+    private double shortEmaSeedSum;
+    private double longEmaSeedSum;
+    private double shortEma = Double.NaN;
+    private double longEma = Double.NaN;
+    private int macdSamples;
+    private double signalEmaSeedSum;
+    private double macdLine = Double.NaN;
+    private double signalLine = Double.NaN;
 
     // 布林帶參數
     private int bollingerPeriod = 20;
@@ -28,9 +38,9 @@ public class TechnicalIndicatorsCalculator {
     private int dPeriod = 3;
 
     public TechnicalIndicatorsCalculator() {
-        this.priceHistory = new ArrayList<>();
-        this.highHistory = new ArrayList<>();
-        this.lowHistory = new ArrayList<>();
+        this.priceHistory = new DoubleRingBuffer(MAX_HISTORY_SIZE);
+        this.highHistory = new DoubleRingBuffer(MAX_HISTORY_SIZE);
+        this.lowHistory = new DoubleRingBuffer(MAX_HISTORY_SIZE);
     }
 
     /**
@@ -54,14 +64,8 @@ public class TechnicalIndicatorsCalculator {
         priceHistory.add(price);
         highHistory.add(high);
         lowHistory.add(low);
+        updateMacdState(price);
 
-        // 限制歷史數據大小，保持性能
-        int maxHistorySize = 1000;
-        while (priceHistory.size() > maxHistorySize || highHistory.size() > maxHistorySize || lowHistory.size() > maxHistorySize) {
-            if (!priceHistory.isEmpty()) priceHistory.remove(0);
-            if (!highHistory.isEmpty()) highHistory.remove(0);
-            if (!lowHistory.isEmpty()) lowHistory.remove(0);
-        }
     }
 
     /**
@@ -70,21 +74,10 @@ public class TechnicalIndicatorsCalculator {
      * @return [macdLine, signalLine, histogram] 或 null 如果數據不足
      */
     public synchronized double[] calculateMACD() {
-        List<Double> prices = List.copyOf(priceHistory);
-        if (prices.size() < macdLongPeriod + macdSignalPeriod) {
+        if (validPriceSamples < macdLongPeriod + macdSignalPeriod
+                || !Double.isFinite(macdLine) || !Double.isFinite(signalLine)) {
             return null; // 數據不足
         }
-
-        // 計算短期和長期EMA
-        double shortEMA = calculateEMA(prices, macdShortPeriod);
-        double longEMA = calculateEMA(prices, macdLongPeriod);
-
-        // MACD線 = 短期EMA - 長期EMA
-        double macdLine = shortEMA - longEMA;
-
-        // 計算信號線（MACD線的EMA）
-        List<Double> macdHistory = calculateMACDHistory(prices);
-        double signalLine = calculateEMA(macdHistory, macdSignalPeriod);
 
         // 柱狀圖 = MACD線 - 信號線
         double histogram = macdLine - signalLine;
@@ -150,28 +143,47 @@ public class TechnicalIndicatorsCalculator {
     }
 
     // ========== 輔助計算方法 ==========
-    /**
-     * 計算指數移動平均（EMA）
-     */
-    private double calculateEMA(List<Double> data, int period) {
-        if (data.size() < period) {
-            return 0;
+    private void updateMacdState(double price) {
+        validPriceSamples++;
+        shortEma = updateEma(price, validPriceSamples, macdShortPeriod, true);
+        longEma = updateEma(price, validPriceSamples, macdLongPeriod, false);
+
+        if (!Double.isFinite(shortEma) || !Double.isFinite(longEma)) {
+            return;
         }
-        // 初始種子用最早 period 筆的 SMA
-        double sum = 0;
-        for (int i = 0; i < period; i++) sum += data.get(i);
-        double ema = sum / period;
+
+        macdLine = shortEma - longEma;
+        macdSamples++;
+        if (macdSamples <= macdSignalPeriod) {
+            signalEmaSeedSum += macdLine;
+            if (macdSamples == macdSignalPeriod) {
+                signalLine = signalEmaSeedSum / macdSignalPeriod;
+            }
+        } else {
+            double multiplier = 2.0 / (macdSignalPeriod + 1);
+            signalLine += (macdLine - signalLine) * multiplier;
+        }
+    }
+
+    private double updateEma(double price, long sampleCount, int period, boolean shortPeriod) {
+        if (sampleCount <= period) {
+            if (shortPeriod) {
+                shortEmaSeedSum += price;
+                return sampleCount == period ? shortEmaSeedSum / period : Double.NaN;
+            }
+            longEmaSeedSum += price;
+            return sampleCount == period ? longEmaSeedSum / period : Double.NaN;
+        }
+
+        double current = shortPeriod ? shortEma : longEma;
         double multiplier = 2.0 / (period + 1);
-        for (int i = period; i < data.size(); i++) {
-            ema = (data.get(i) - ema) * multiplier + ema;
-        }
-        return ema;
+        return current + (price - current) * multiplier;
     }
 
     /**
      * 計算簡單移動平均（SMA）
      */
-    private double calculateSMA(List<Double> data, int period) {
+    private double calculateSMA(DoubleRingBuffer data, int period) {
         if (data.size() < period) {
             return 0;
         }
@@ -184,10 +196,17 @@ public class TechnicalIndicatorsCalculator {
         return sum / period;
     }
 
+    private double calculateSMA(List<Double> data, int period) {
+        if (data.size() < period) return 0.0;
+        double sum = 0.0;
+        for (int i = data.size() - period; i < data.size(); i++) sum += data.get(i);
+        return sum / period;
+    }
+
     /**
      * 計算標準差
      */
-    private double calculateStandardDeviation(List<Double> data, int period) {
+    private double calculateStandardDeviation(DoubleRingBuffer data, int period) {
         if (data.size() < period) {
             return 0;
         }
@@ -233,22 +252,6 @@ public class TechnicalIndicatorsCalculator {
         }
 
         return lowest;
-    }
-
-    /**
-     * 計算MACD歷史數據（用於信號線計算）
-     */
-    private List<Double> calculateMACDHistory(List<Double> prices) {
-        List<Double> macdHistory = new ArrayList<>();
-
-        for (int i = macdLongPeriod; i <= prices.size(); i++) {
-            List<Double> subPrices = prices.subList(0, i);
-            double shortEMA = calculateEMA(subPrices, macdShortPeriod);
-            double longEMA = calculateEMA(subPrices, macdLongPeriod);
-            macdHistory.add(shortEMA - longEMA);
-        }
-
-        return macdHistory;
     }
 
     /**
@@ -298,5 +301,35 @@ public class TechnicalIndicatorsCalculator {
             lowest = Math.min(lowest, lowHistory.get(i));
         }
         return lowest;
+    }
+
+    /** 固定容量環形緩衝，新樣本以 O(1) 覆寫最舊值。 */
+    private static final class DoubleRingBuffer {
+        private final double[] values;
+        private int start;
+        private int size;
+
+        private DoubleRingBuffer(int capacity) {
+            if (capacity <= 0) throw new IllegalArgumentException("capacity must be positive");
+            values = new double[capacity];
+        }
+
+        private void add(double value) {
+            if (size < values.length) {
+                values[(start + size) % values.length] = value;
+                size++;
+            } else {
+                values[start] = value;
+                start = (start + 1) % values.length;
+            }
+        }
+
+        private double get(int index) {
+            if (index < 0 || index >= size) throw new IndexOutOfBoundsException(index);
+            return values[(start + index) % values.length];
+        }
+
+        private int size() { return size; }
+        private boolean isEmpty() { return size == 0; }
     }
 }

@@ -9,6 +9,14 @@ import StockMainAction.model.core.Transaction;
 import StockMainAction.model.core.TransactionJournal;
 import StockMainAction.model.core.ExecutionResult;
 import StockMainAction.model.core.OrderSubmissionResult;
+import StockMainAction.model.bot.BotDecision;
+import StockMainAction.model.bot.BotPersonality;
+import StockMainAction.model.bot.BotStrategy;
+import StockMainAction.model.bot.EliteBotCoordinator;
+import StockMainAction.model.bot.MarketSnapshot;
+import StockMainAction.model.bot.OpenAiDecisionProvider;
+import StockMainAction.model.bot.RegimeAwareBotStrategy;
+import StockMainAction.model.bot.RetailBotConfig;
 import StockMainAction.service.PersonalTradeService;
 import StockMainAction.util.logging.MarketLogger;
 import StockMainAction.util.logging.LogicAudit;
@@ -18,6 +26,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
 import java.time.Clock;
+import java.nio.file.Path;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledExecutorService;
@@ -44,6 +53,16 @@ public class StockMarketModel implements AutoCloseable {
     private PersonalTradeService personalTradeService;
     // 小額噪音交易者（主動吃單/侵略性掛單，增加成交與波動）
     private List<NoiseTraderAI> noiseTraders;
+    private volatile List<EliteBotCoordinator> eliteBots = List.of();
+    private volatile List<BotStrategy> localBotStrategies = List.of();
+    private volatile int eliteBotCount;
+    private OpenAiDecisionProvider openAiDecisionProvider;
+    private volatile int lastTradeVolume;
+
+    private record BotMarketFrame(double price, double sma, double rsi, double volatility,
+            double trend, double bestBid, double bestAsk, int bidVolume, int askVolume,
+            double macdHistogram, double stochasticK, double vwap, double averageVolume,
+            int lastTradeVolume, java.util.Map<RetailInvestorAI, Integer> openOrders) { }
 
     /**
      * 噪音交易者自適應參數（由 UI/分析推送） - longHitRate01 / shortHitRate01: B(+10根)
@@ -201,7 +220,9 @@ public class StockMarketModel implements AutoCloseable {
     public static final class RetailStrategyConfig {
         public final RetailLogicModel model;
         public final double riskPerTrade;      // 0..1（例如 0.03 = 3%）
-        public final double randomTradeProb;   // 0..1（隨機交易觸發機率）
+        public final double opportunityEventsPerMinute; // 全體散戶每分鐘預期積極事件數
+        /** Legacy per-bot/tick approximation retained for the old strategy path. */
+        public final double randomTradeProb;
         public final double spreadLimitRatio;  // 0..1（價差比例上限，超過就不交易）
         public final double rsiBuy;            // 0..100
         public final double rsiSell;           // 0..100
@@ -213,7 +234,7 @@ public class StockMarketModel implements AutoCloseable {
         public RetailStrategyConfig(
                 RetailLogicModel model,
                 double riskPerTrade,
-                double randomTradeProb,
+                double opportunityEventsPerMinute,
                 double spreadLimitRatio,
                 double rsiBuy,
                 double rsiSell,
@@ -224,7 +245,8 @@ public class StockMarketModel implements AutoCloseable {
         ) {
             this.model = model == null ? RetailLogicModel.MIXED : model;
             this.riskPerTrade = riskPerTrade;
-            this.randomTradeProb = randomTradeProb;
+            this.opportunityEventsPerMinute = opportunityEventsPerMinute;
+            this.randomTradeProb = Math.max(0.0, opportunityEventsPerMinute) / (60.0 * 15.0);
             this.spreadLimitRatio = spreadLimitRatio;
             this.rsiBuy = rsiBuy;
             this.rsiSell = rsiSell;
@@ -238,7 +260,7 @@ public class StockMarketModel implements AutoCloseable {
             return new RetailStrategyConfig(
                     RetailLogicModel.MIXED,
                     0.03,   // 3%
-                    0.005,  // 0.5%
+                    5.0,    // 全體散戶每分鐘約 5 筆積極事件
                     0.008,  // 0.8%
                     30.0,
                     70.0,
@@ -261,7 +283,8 @@ public class StockMarketModel implements AutoCloseable {
         // 夾值保護（避免 UI 填錯造成極端行為）
         RetailLogicModel m = cfg.model == null ? RetailLogicModel.MIXED : cfg.model;
         double risk = Double.isFinite(cfg.riskPerTrade) ? Math.max(0.0, Math.min(0.5, cfg.riskPerTrade)) : 0.03;
-        double rand = Double.isFinite(cfg.randomTradeProb) ? Math.max(0.0, Math.min(0.2, cfg.randomTradeProb)) : 0.005;
+        double events = Double.isFinite(cfg.opportunityEventsPerMinute)
+                ? Math.max(0.0, Math.min(60.0, cfg.opportunityEventsPerMinute)) : 5.0;
         double spr = Double.isFinite(cfg.spreadLimitRatio) ? Math.max(0.0, Math.min(0.05, cfg.spreadLimitRatio)) : 0.008;
         double rb = Double.isFinite(cfg.rsiBuy) ? Math.max(0.0, Math.min(100.0, cfg.rsiBuy)) : 30.0;
         double rs = Double.isFinite(cfg.rsiSell) ? Math.max(0.0, Math.min(100.0, cfg.rsiSell)) : 70.0;
@@ -270,10 +293,10 @@ public class StockMarketModel implements AutoCloseable {
         int wait = Math.max(0, Math.min(200, cfg.minTradeWaitTicks));
         int lossCd = Math.max(0, Math.min(500, cfg.lossCooldownPerLoss));
 
-        retailStrategyConfig = new RetailStrategyConfig(m, risk, rand, spr, rb, rs, te, me, wait, lossCd);
+        retailStrategyConfig = new RetailStrategyConfig(m, risk, events, spr, rb, rs, te, me, wait, lossCd);
         try {
-            logger.info(String.format("更新散戶策略模型：%s, risk=%.2f%%, rand=%.2f%%, spread<=%.2f%%",
-                    m, risk * 100.0, rand * 100.0, spr * 100.0), "RETAIL_CONFIG");
+            logger.info(String.format("更新散戶策略模型：%s, risk=%.2f%%, events=%.1f/min, spread<=%.2f%%",
+                    m, risk * 100.0, events, spr * 100.0), "RETAIL_CONFIG");
         } catch (Exception ex) {
             logger.warn("Retail strategy configuration log failed: " + ex.getMessage(), "RETAIL_CONFIG");
         }
@@ -295,8 +318,6 @@ public class StockMarketModel implements AutoCloseable {
     // 個人戶（PERSONAL）初始資金：獨立於散戶初始資金，避免共用造成統計/行為混淆
     private double initialPersonalCash = 10000000;
     private int initialRetails = 15;
-    private int marketBehaviorStock = 0;
-    private double marketBehaviorGash = -9999999.0;
 
     // === 玩法參數（可自行調整）===
     private int marketMakerCount = 5;      // 建議 2~5
@@ -325,23 +346,15 @@ public class StockMarketModel implements AutoCloseable {
     private TechnicalIndicatorsCalculator technicalCalculator;
 
     // 最近一次計算的技術指標值（供策略/風控倉位縮放使用）
-    private volatile double lastMacdLine = Double.NaN;
-    private volatile double lastMacdSignal = Double.NaN;
     private volatile double lastMacdHist = Double.NaN;
-    private volatile double lastBollUpper = Double.NaN;
-    private volatile double lastBollMiddle = Double.NaN;
-    private volatile double lastBollLower = Double.NaN;
     private volatile double lastK = Double.NaN;
-    private volatile double lastD = Double.NaN;
-    private volatile double lastJ = Double.NaN;
 
-    // 事件模式參數（全域）
-    private String eventMode = "一般"; // 一般/新聞/財報
-    private int eventWindow = 60;
-    private int eventConsecutive = 3;
-    private int eventBaseThreshold = 65;
-    private int eventThresholdBoost = 0; // 新聞+5，財報+10
-    private double eventPositionScale = 1.0; // 新聞0.85，財報0.7
+    // window/consecutive 屬於 View 的圖表事件偵測；模型只保留策略真正會消費的設定。
+    private volatile EventStrategySettings eventStrategySettings =
+            new EventStrategySettings(65, 0, 1.0, "一般");
+
+    private record EventStrategySettings(
+            int baseThreshold, int thresholdBoost, double positionScale, String mode) { }
 
     // 模型監聽器介面 - 用於通知View更新
     public interface ModelListener {
@@ -481,7 +494,8 @@ public class StockMarketModel implements AutoCloseable {
 
         // 散戶（多個）
         if (retailInvestors != null) {
-            for (RetailInvestorAI ri : retailInvestors) {
+            for (int i = 0; i < retailInvestors.size(); i++) {
+                RetailInvestorAI ri = retailInvestors.get(i);
                 if (ri == null || ri.getAccount() == null) {
                     continue;
                 }
@@ -498,7 +512,7 @@ public class StockMarketModel implements AutoCloseable {
                         acc.getFrozenStocks(),
                         assets,
                         pct,
-                        ""
+                        i < eliteBots.size() ? eliteBots.get(i).status() : localBotStatus(i)
                 ));
             }
         }
@@ -556,28 +570,22 @@ public class StockMarketModel implements AutoCloseable {
 
     // 設定事件模式參數（由 UI 下發）
     public void setEventParams(int window, int consecutive, int baseThreshold, String mode) {
-        this.eventWindow = Math.max(1, window);
-        this.eventConsecutive = Math.max(1, consecutive);
-        this.eventBaseThreshold = Math.max(1, Math.min(99, baseThreshold));
-        this.eventMode = (mode == null ? "一般" : mode);
-        if ("新聞".equals(this.eventMode)) {
-            this.eventThresholdBoost = 5;
-            this.eventPositionScale = 0.85;
-        } else if ("財報".equals(this.eventMode)) {
-            this.eventThresholdBoost = 10;
-            this.eventPositionScale = 0.70;
-        } else {
-            this.eventThresholdBoost = 0;
-            this.eventPositionScale = 1.0;
-        }
+        String normalizedMode = mode == null ? "一般" : mode;
+        int normalizedThreshold = Math.max(1, Math.min(99, baseThreshold));
+        int thresholdBoost = "新聞".equals(normalizedMode) ? 5 : "財報".equals(normalizedMode) ? 10 : 0;
+        double positionScale = "新聞".equals(normalizedMode) ? 0.85 : "財報".equals(normalizedMode) ? 0.70 : 1.0;
+        eventStrategySettings = new EventStrategySettings(
+                normalizedThreshold, thresholdBoost, positionScale, normalizedMode);
         // 通知 UI
-        sendInfoMessage(String.format("事件模式：%s（門檻+%d%%，倉位係數=%.2f）", this.eventMode, this.eventThresholdBoost, this.eventPositionScale));
+        sendInfoMessage(String.format("事件模式：%s（視窗=%d，連續=%d，門檻+%d%%，倉位係數=%.2f）",
+                normalizedMode, Math.max(1, window), Math.max(1, consecutive), thresholdBoost, positionScale));
     }
 
     // 取得事件模式下的有效門檻值（若未設定則回傳傳入的預設）
     public int getEventEffectiveThresholdOr(int fallback) {
-        int base = (eventBaseThreshold > 0 ? eventBaseThreshold : fallback);
-        int eff = base + eventThresholdBoost;
+        EventStrategySettings settings = eventStrategySettings;
+        int base = settings.baseThreshold() > 0 ? settings.baseThreshold() : fallback;
+        int eff = base + settings.thresholdBoost();
         if (eff < 1) {
             eff = 1;
         }
@@ -589,7 +597,7 @@ public class StockMarketModel implements AutoCloseable {
 
     // 倉位縮放係數（散戶/主力用）
     public double getEventPositionScale() {
-        return eventPositionScale;
+        return eventStrategySettings.positionScale();
     }
 
     /**
@@ -705,11 +713,15 @@ public class StockMarketModel implements AutoCloseable {
      */
     private void initializeRetailInvestors(int numberOfInvestors) {
         retailInvestors = new ArrayList<>();
+        List<BotStrategy> localStrategies = new ArrayList<>();
         for (int i = 0; i < numberOfInvestors; i++) {
             RetailInvestorAI investor = new RetailInvestorAI(
                     initialRetailCash, "RetailInvestor" + (i + 1), this, childRandom(), clock);
+            investor.bindTradingContext(orderBook, stock);
             retailInvestors.add(investor);
+            localStrategies.add(new RegimeAwareBotStrategy(BotPersonality.forIndex(i), i));
         }
+        localBotStrategies = List.copyOf(localStrategies);
     }
 
     private Random childRandom() {
@@ -854,19 +866,10 @@ public class StockMarketModel implements AutoCloseable {
 
         // 保存最近一次指標值
         if (macdResult != null) {
-            lastMacdLine = macdResult[0];
-            lastMacdSignal = macdResult[1];
             lastMacdHist = macdResult[2];
-        }
-        if (bollingerResult != null) {
-            lastBollUpper = bollingerResult[0];
-            lastBollMiddle = bollingerResult[1];
-            lastBollLower = bollingerResult[2];
         }
         if (kdjResult != null) {
             lastK = kdjResult[0];
-            lastD = kdjResult[1];
-            lastJ = kdjResult[2];
         }
 
         final double[] macd = macdResult;
@@ -891,67 +894,39 @@ public class StockMarketModel implements AutoCloseable {
             }
 
             // 原有的其他通知
-            listener.onMarketStateChanged(
-                    getAverageRetailCash(),
-                    getAverageRetailStocks(),
-                    mainForce.getAccount().getAvailableFunds(),
-                    mainForce.getAccount().getStockInventory(),
-                    mainForce.getTargetPrice(),
-                    mainForce.getAverageCostPrice(),
-                    getMarketMakersTotalFunds(),
-                    getMarketMakersTotalStocks()
-            );
-            listener.onUserAccountUpdated(
-                    userInvestor.getAccount().getStockInventory(),
-                    userInvestor.getAccount().getAvailableFunds(),
-                    userInvestor.getAverageCostPrice(),
-                    userInvestor.getTakeProfitPrice()
-            );
+            notifyAccountState(listener);
             listener.onOrderBookChanged();
         }));
     }
 
-    // 可選：提供獲取技術指標計算器的方法（用於調試或配置）
-    public TechnicalIndicatorsCalculator getTechnicalCalculator() {
-        return technicalCalculator;
+    private void notifyAccountState(ModelListener listener) {
+        listener.onMarketStateChanged(
+                getAverageRetailCash(),
+                getAverageRetailStocks(),
+                mainForce.getAccount().getAvailableFunds(),
+                mainForce.getAccount().getStockInventory(),
+                mainForce.getTargetPrice(),
+                mainForce.getAverageCostPrice(),
+                getMarketMakersTotalFunds(),
+                getMarketMakersTotalStocks()
+        );
+        listener.onUserAccountUpdated(
+                userInvestor.getAccount().getStockInventory(),
+                userInvestor.getAccount().getAvailableFunds(),
+                userInvestor.getAverageCostPrice(),
+                userInvestor.getTakeProfitPrice()
+        );
     }
 
     // ===== 指標值 Getter（NaN 表示暫無） =====
-    public double getLastMacdLine() {
-        return lastMacdLine;
-    }
-
-    public double getLastMacdSignal() {
-        return lastMacdSignal;
-    }
-
     public double getLastMacdHist() {
         return lastMacdHist;
-    }
-
-    public double getLastBollUpper() {
-        return lastBollUpper;
-    }
-
-    public double getLastBollMiddle() {
-        return lastBollMiddle;
-    }
-
-    public double getLastBollLower() {
-        return lastBollLower;
     }
 
     public double getLastK() {
         return lastK;
     }
 
-    public double getLastD() {
-        return lastD;
-    }
-
-    public double getLastJ() {
-        return lastJ;
-    }
 
     // ===== 近期 Tape 統計（供策略與風控使用） =====
     public double getRecentTPS(int n) {
@@ -1078,15 +1053,132 @@ public class StockMarketModel implements AutoCloseable {
         if (orderBook != null) {
             orderBook.close();
         }
+        synchronized (this) {
+            if (openAiDecisionProvider != null) {
+                openAiDecisionProvider.close();
+                openAiDecisionProvider = null;
+            }
+            eliteBots = List.of();
+            localBotStrategies = List.of();
+        }
     }
 
     /**
      * 讓所有自動化散戶做出決策並提交訂單
      */
     private void executeRetailInvestorDecisions() {
-        for (RetailInvestorAI investor : retailInvestors) {
-            investor.makeDecision(stock, orderBook, this);
+        List<EliteBotCoordinator> coordinators = eliteBots;
+        List<BotStrategy> localStrategies = localBotStrategies;
+        BotMarketFrame frame = createBotMarketFrame();
+        RetailBotConfig botConfig = currentRetailBotConfig();
+        java.util.Set<Integer> aggressiveBots = selectAggressiveOpportunityBots();
+        for (int i = 0; i < retailInvestors.size(); i++) {
+            RetailInvestorAI investor = retailInvestors.get(i);
+            MarketSnapshot snapshot = createMarketSnapshot(frame, investor);
+            if (i < coordinators.size()) {
+                coordinators.get(i).configure(botConfig);
+                BotDecision decision = coordinators.get(i).decide(snapshot, aggressiveBots.contains(i));
+                investor.executeBotDecision(decision, snapshot);
+            } else {
+                BotStrategy strategy = i < localStrategies.size()
+                        ? localStrategies.get(i) : new RegimeAwareBotStrategy(BotPersonality.forIndex(i), i);
+                strategy.configure(botConfig);
+                investor.executeBotDecision(strategy.decide(snapshot, aggressiveBots.contains(i)), snapshot);
+            }
         }
+    }
+
+    private RetailBotConfig currentRetailBotConfig() {
+        RetailStrategyConfig cfg = retailStrategyConfig;
+        RetailBotConfig.LogicMode mode = RetailBotConfig.LogicMode.valueOf(cfg.model.name());
+        return new RetailBotConfig(mode, cfg.riskPerTrade, cfg.spreadLimitRatio,
+                cfg.rsiBuy, cfg.rsiSell, cfg.trendEntry, cfg.macdHistEntry,
+                cfg.minTradeWaitTicks, cfg.lossCooldownPerLoss);
+    }
+
+    /** Allocates a market-wide expected event rate, independent of bot count and tick speed. */
+    private java.util.Set<Integer> selectAggressiveOpportunityBots() {
+        int population = retailInvestors == null ? 0 : retailInvestors.size();
+        double eventsPerTick = expectedRetailEventsPerTick(
+                retailStrategyConfig.opportunityEventsPerMinute, simulationPeriodMillis);
+        int eventCount = (int) Math.floor(eventsPerTick);
+        if (random.nextDouble() < eventsPerTick - eventCount) eventCount++;
+        eventCount = Math.min(population, eventCount);
+        java.util.Set<Integer> selected = new java.util.HashSet<>();
+        while (selected.size() < eventCount) selected.add(random.nextInt(population));
+        return selected;
+    }
+
+    static double expectedRetailEventsPerTick(double eventsPerMinute, int periodMillis) {
+        return Math.max(0.0, eventsPerMinute) * Math.max(1, periodMillis) / 60_000.0;
+    }
+
+    public synchronized void configureEliteBots(boolean apiEnabled, int requestedCount) {
+        int count = Math.max(0, Math.min(3, requestedCount));
+        if (openAiDecisionProvider != null) {
+            openAiDecisionProvider.close();
+            openAiDecisionProvider = null;
+        }
+        if (apiEnabled && count > 0) {
+            try {
+                openAiDecisionProvider = OpenAiDecisionProvider.fromEnvironment(
+                        Path.of(System.getProperty("user.dir", ".")));
+            } catch (Exception ex) {
+                logger.warn("OpenAI 對手無法啟用，自動改用本機自適應：" + ex.getMessage(), "ELITE_AI");
+            }
+        }
+        List<EliteBotCoordinator> configured = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            configured.add(new EliteBotCoordinator("RetailInvestor" + (i + 1), openAiDecisionProvider,
+                    BotPersonality.forIndex(i)));
+        }
+        eliteBotCount = count;
+        eliteBots = List.copyOf(configured);
+    }
+
+    public int getEliteBotCount() { return eliteBotCount; }
+
+    public String getEliteAiStatus() {
+        if (eliteBots.isEmpty()) return "未啟用菁英對手";
+        if (openAiDecisionProvider == null) return eliteBotCount + " 位本機自適應 AI";
+        return eliteBotCount + " 位 OpenAI 菁英 AI（失敗自動降級）";
+    }
+
+    private String localBotStatus(int index) {
+        List<BotStrategy> strategies = localBotStrategies;
+        if (index >= 0 && index < strategies.size() && strategies.get(index) instanceof RegimeAwareBotStrategy local) {
+            return "本機策略：" + local.status();
+        }
+        return "本機策略";
+    }
+
+    private BotMarketFrame createBotMarketFrame() {
+        List<Order> bids = orderBook.getTopBuyOrders(5);
+        List<Order> asks = orderBook.getTopSellOrders(5);
+        double bestBid = bids.isEmpty() ? 0.0 : bids.get(0).getPrice();
+        double bestAsk = asks.isEmpty() ? 0.0 : asks.get(0).getPrice();
+        int bidVolume = bids.stream().mapToInt(Order::getVolume).sum();
+        int askVolume = asks.stream().mapToInt(Order::getVolume).sum();
+        java.util.Map<RetailInvestorAI, Integer> openOrders = new java.util.IdentityHashMap<>();
+        java.util.stream.Stream.concat(orderBook.getBuyOrders().stream(), orderBook.getSellOrders().stream())
+                .map(Order::getTrader)
+                .filter(RetailInvestorAI.class::isInstance)
+                .map(RetailInvestorAI.class::cast)
+                .forEach(trader -> openOrders.merge(trader, 1, Integer::sum));
+        return new BotMarketFrame(stock.getPrice(), marketAnalyzer.calculateSMA(), marketAnalyzer.getRSI(),
+                marketAnalyzer.calculateVolatility(), marketAnalyzer.getRecentPriceTrend(), bestBid, bestAsk,
+                bidVolume, askVolume, getLastMacdHist(), getLastK(), marketAnalyzer.getWeightedAveragePrice(),
+                marketAnalyzer.getRecentAverageVolume(), lastTradeVolume, openOrders);
+    }
+
+    private MarketSnapshot createMarketSnapshot(BotMarketFrame frame, RetailInvestorAI investor) {
+        UserAccount account = investor.getAccount();
+        return new MarketSnapshot(timeStep, frame.price(), frame.sma(), frame.rsi(), frame.volatility(),
+                frame.trend(), frame.bestBid(), frame.bestAsk(), frame.bidVolume(), frame.askVolume(),
+                account.getAvailableFunds(), account.getStockInventory(), account.getTotalFunds(),
+                account.getTotalStocks(), investor.getAverageCostPrice(), frame.openOrders().getOrDefault(investor, 0),
+                frame.macdHistogram(), frame.stochasticK(), frame.vwap(), frame.averageVolume(),
+                frame.lastTradeVolume());
     }
 
     /**
@@ -1172,14 +1264,28 @@ public class StockMarketModel implements AutoCloseable {
         }
         totalInventory += marketAvail + marketFrozen;
 
+        // 噪音交易者帳戶（合計）
+        int noiseAvail = 0;
+        int noiseFrozen = 0;
+        if (noiseTraders != null) {
+            for (NoiseTraderAI noiseTrader : noiseTraders) {
+                if (noiseTrader != null && noiseTrader.getAccount() != null) {
+                    noiseAvail += noiseTrader.getAccount().getStockInventory();
+                    noiseFrozen += noiseTrader.getAccount().getFrozenStocks();
+                }
+            }
+        }
+        totalInventory += noiseAvail + noiseFrozen;
+
         // 稽核分解
         LogicAudit.info("INVENTORY_BREAKDOWN", String.format(
-                "main(avail=%d,frozen=%d) retail(avail=%d,frozen=%d) user(a=%d,f=%d) market(a=%d,f=%d)",
+                "main(avail=%d,frozen=%d) retail(avail=%d,frozen=%d) user(a=%d,f=%d) market(a=%d,f=%d) noise(a=%d,f=%d)",
                 mainForceAvail, mainForceFrozen,
                 sumRetailAvail, sumRetailFrozen,
                 userInvestor != null ? userInvestor.getAccount().getStockInventory() : 0,
                 userInvestor != null ? userInvestor.getAccount().getFrozenStocks() : 0,
-                marketAvail, marketFrozen));
+                marketAvail, marketFrozen,
+                noiseAvail, noiseFrozen));
 
         return totalInventory;
     }
@@ -1277,8 +1383,8 @@ public class StockMarketModel implements AutoCloseable {
         try {
             if (orderBook != null) {
                 orderBook.setMatchingMode(mode);
-                // 通知所有監聽器
-                notifyListenersOfUpdates();
+                updateLabels();
+                updateOrderBookDisplay();
                 logger.info("模型層成功更改撮合模式：" + mode, "MARKET_MODEL");
             } else {
                 logger.error("無法更改撮合模式：OrderBook 為 null", "MARKET_MODEL");
@@ -1317,8 +1423,8 @@ public class StockMarketModel implements AutoCloseable {
      * 更新界面標籤 替代 simulation.updateLabels() 方法
      */
     public void updateLabels() {
-        // 通知所有監聽器更新界面
-        notifyListenersOfUpdates();
+        // 委託與成交熱路徑只更新帳戶／市場標籤；價格與技術指標由模擬 tick 統一取樣。
+        runOnEdt(() -> listeners.forEach(this::notifyAccountState));
     }
 
     /**
@@ -1370,6 +1476,7 @@ public class StockMarketModel implements AutoCloseable {
 
     // 添加成交記錄的方法
     public void addTransaction(Transaction transaction) {
+        lastTradeVolume = transaction == null ? 0 : Math.max(0, transaction.getVolume());
         transactionJournal.add(transaction);
         notifyTransactionAdded(transaction);
     }

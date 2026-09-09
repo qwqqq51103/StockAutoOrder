@@ -17,6 +17,43 @@ import static org.junit.Assert.assertTrue;
 
 public class MainViewChartLifecycleTest {
     @Test
+    public void queuedIndicatorUpdateIsDiscardedWhenWindowCloses() throws Exception {
+        XYSeries first = new XYSeries("first");
+        XYSeries second = new XYSeries("second");
+        XYSeries third = new XYSeries("third");
+        AtomicBoolean active = new AtomicBoolean(true);
+        AtomicInteger flushes = new AtomicInteger();
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        runOnEdtAndWait(() -> {
+            Thread producer = new Thread(() -> {
+                try {
+                    MainViewChartLifecycle.updateIndicatorTripleOnEdt(1, 10, 20, 30,
+                            first, second, third, 10, flushes::incrementAndGet,
+                            failure::set, active::get);
+                } catch (Throwable ex) {
+                    failure.set(ex);
+                }
+            });
+            producer.start();
+            try {
+                producer.join(2_000);
+                org.junit.Assert.assertFalse(producer.isAlive());
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(ex);
+            } finally {
+                active.set(false);
+            }
+        });
+        flushEdt();
+        assertNull(failure.get());
+        assertEquals(0, first.getItemCount());
+        assertEquals(0, second.getItemCount());
+        assertEquals(0, third.getItemCount());
+        assertEquals(0, flushes.get());
+    }
+
+    @Test
     public void backgroundIndicatorUpdateMutatesSeriesAndFlushesOnEdt() throws Exception {
         XYSeries first = new XYSeries("first");
         XYSeries second = new XYSeries("second");

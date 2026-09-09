@@ -245,40 +245,4 @@ public class QuickTradeManager {
         return new ArrayList<>(quickTradeConfigs);
     }
 
-    /**
-     * 獲取所有快捷鍵映射
-     */
-    public Map<String, String> getHotkeyMappings() {
-        Map<String, String> mappings = new HashMap<>();
-        for (QuickTradeConfig config : quickTradeConfigs) {
-            if (config.getHotkey() != null && !config.getHotkey().isEmpty()) {
-                mappings.put(config.getHotkey(), config.getName());
-            }
-        }
-        return mappings;
-    }
-
-    /**
-     * 導出配置為JSON格式（簡化版）
-     */
-    public String exportConfigs() {
-        StringBuilder json = new StringBuilder();
-        json.append("[\n");
-        for (int i = 0; i < quickTradeConfigs.size(); i++) {
-            QuickTradeConfig config = quickTradeConfigs.get(i);
-            json.append("  {\n");
-            json.append("    \"name\": \"").append(config.getName()).append("\",\n");
-            json.append("    \"tradeType\": \"").append(config.getTradeType()).append("\",\n");
-            json.append("    \"priceStrategy\": \"").append(config.getPriceStrategy()).append("\",\n");
-            json.append("    \"isBuy\": ").append(config.isBuy()).append(",\n");
-            json.append("    \"hotkey\": \"").append(config.getHotkey()).append("\"\n");
-            json.append("  }");
-            if (i < quickTradeConfigs.size() - 1) {
-                json.append(",");
-            }
-            json.append("\n");
-        }
-        json.append("]");
-        return json.toString();
-    }
 }

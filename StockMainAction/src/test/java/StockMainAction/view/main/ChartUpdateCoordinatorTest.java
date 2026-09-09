@@ -20,6 +20,53 @@ import static org.junit.Assert.assertTrue;
 
 public class ChartUpdateCoordinatorTest {
     @Test
+    public void continuousRequestsDoNotPostponeRefreshIndefinitely() throws Exception {
+        ChartUpdateCoordinator coordinator = new ChartUpdateCoordinator(80);
+        JFreeChart chart = newChart();
+        CountDownLatch changed = new CountDownLatch(1);
+        chart.addChangeListener(event -> changed.countDown());
+        javax.swing.Timer producer = new javax.swing.Timer(5, event -> coordinator.requestFlush());
+        try {
+            SwingUtilities.invokeAndWait(() -> {
+                coordinator.register(chart);
+                coordinator.requestFlush();
+                producer.start();
+            });
+            assertTrue("continuous data must still refresh the chart", changed.await(2, TimeUnit.SECONDS));
+        } finally {
+            SwingUtilities.invokeAndWait(() -> {
+                producer.stop();
+                coordinator.close();
+            });
+        }
+    }
+
+    @Test
+    public void closeInsideNotificationStopsRemainingNotifications() throws Exception {
+        ChartUpdateCoordinator coordinator = new ChartUpdateCoordinator(1);
+        AtomicInteger notifications = new AtomicInteger();
+        CountDownLatch changed = new CountDownLatch(1);
+        ChartChangeListener listener = event -> {
+            notifications.incrementAndGet();
+            coordinator.close();
+            changed.countDown();
+        };
+        try {
+            for (int i = 0; i < 3; i++) {
+                JFreeChart chart = newChart();
+                chart.addChangeListener(listener);
+                coordinator.register(chart);
+            }
+            coordinator.requestFlush();
+            assertTrue(changed.await(2, TimeUnit.SECONDS));
+            drainEdt();
+            assertEquals("closed windows must not receive queued notifications", 1, notifications.get());
+        } finally {
+            coordinator.close();
+        }
+    }
+
+    @Test
     public void requestFlushFromBackgroundFiresChartChangedOnEdt() throws Exception {
         JFreeChart chart = newChart();
         ChartUpdateCoordinator coordinator = new ChartUpdateCoordinator(1);

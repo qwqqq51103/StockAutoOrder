@@ -10,9 +10,6 @@ import StockMainAction.model.core.OrderSide;
 import StockMainAction.model.strategy.OrderIntent;
 import StockMainAction.model.strategy.OrderAgeTracker;
 import java.time.Clock;
-import java.util.Deque;
-import java.util.LinkedList;
-import java.util.Queue;
 import java.util.List;
 import java.util.ArrayList;
 import java.util.Random;
@@ -30,7 +27,6 @@ public class MainForceStrategyWithOrderBook implements Trader {
 
     private OrderBook orderBook;
     private Stock stock;
-    private StringBuilder tradeLog;
     private double targetPrice;         // 主力目標價位
     private double averageCostPrice;    // 目前籌碼的平均成本價格
     private Random random;
@@ -42,11 +38,6 @@ public class MainForceStrategyWithOrderBook implements Trader {
     // 目標價的期望利潤率（例如 50%）
     private static final double EXPECTED_PROFIT_MARGIN = 0.5;
     private static final double VOLATILITY_FACTOR = 0.5;
-
-    // 最近價格、成交量、波動性
-    private Queue<Integer> recentVolumes;
-    private double volatility;
-    private Deque<Double> recentPrices;
 
     private double buyThreshold = 0.95;  // 設定新的買入門檻，例如低於 SMA 的 1%
     private double sellThreshold = 3.5; // 設定新的賣出門檻，例如高於 SMA 的 2%
@@ -343,12 +334,8 @@ public class MainForceStrategyWithOrderBook implements Trader {
         this.orderBook = orderBook;
         this.stock = stock;
         this.model = model;
-        this.tradeLog = new StringBuilder();
         this.random = java.util.Objects.requireNonNull(random, "random");
         this.orderAges = new OrderAgeTracker(clock);
-        this.recentVolumes = new LinkedList<>();
-        this.recentPrices = new LinkedList<>();
-        this.volatility = 0.0;
         this.account = new UserAccount(initialCash, initStock);
     }
 
@@ -585,12 +572,13 @@ public class MainForceStrategyWithOrderBook implements Trader {
                             int placed = 0;
                             for (int i = 1; i <= 3; i++) {
                                 double px = computeBuyLimitPrice(currentPrice * (1 - i * 0.005), sma, rsi, volatility);
-                                Order o = Order.createLimitBuyOrder(px, Math.max(10, vol / 3), this);
-                                trackOrderCreation(o.getId());
-                                executeIntent(orderBook, OrderIntent.limit(OrderSide.BUY,
-                                        o.getVolume(), px, "main force ladder buy"));
-                                placed += o.getVolume();
-                                LogicAudit.info("MAIN_FORCE_ORDER", String.format("ACCUM buy %d @ %.4f", o.getVolume(), px));
+                                int orderVolume = Math.max(10, vol / 3);
+                                if (submitTrackedLimitOrder(OrderSide.BUY, orderVolume, px,
+                                        "main force ladder buy")) {
+                                    placed += orderVolume;
+                                    LogicAudit.info("MAIN_FORCE_ORDER", String.format(
+                                            "ACCUM buy %d @ %.4f", orderVolume, px));
+                                }
                             }
                             // 牆面迴避：若賣側牆明顯，降低撤換間隔，靠近牆下方掛單
                             if (wall.sellWall) {
@@ -675,12 +663,12 @@ public class MainForceStrategyWithOrderBook implements Trader {
                                 for (int i = 1; i <= 3 && placed < hold; i++) {
                                     double px = computeSellLimitPrice(currentPrice * (1 + i * 0.005), sma, rsi, volatility);
                                     int size = Math.min(chunk, hold - placed);
-                                    Order o = Order.createLimitSellOrder(px, size, this);
-                                    trackOrderCreation(o.getId());
-                                    executeIntent(orderBook, OrderIntent.limit(OrderSide.SELL,
-                                            size, px, "main force ladder sell"));
-                                    placed += size;
-                                    LogicAudit.info("MAIN_FORCE_ORDER", String.format("DIST sell %d @ %.4f", size, px));
+                                    if (submitTrackedLimitOrder(OrderSide.SELL, size, px,
+                                            "main force ladder sell")) {
+                                        placed += size;
+                                        LogicAudit.info("MAIN_FORCE_ORDER", String.format(
+                                                "DIST sell %d @ %.4f", size, px));
+                                    }
                                 }
                                 // 若買側牆明顯，增加撤換頻率（避免掛單阻塞）
                                 if (wall.buyWall) {
@@ -891,10 +879,10 @@ public class MainForceStrategyWithOrderBook implements Trader {
             }
 
             // 創建並提交買單
-            Order buyOrder = Order.createLimitBuyOrder(limitPrice, volume, this);
-            trackOrderCreation(buyOrder.getId());
-            executeIntent(orderBook, OrderIntent.limit(OrderSide.BUY,
-                    volume, limitPrice, "main force limit buy"));
+            if (!submitTrackedLimitOrder(OrderSide.BUY, volume, limitPrice,
+                    "main force limit buy")) {
+                return 0;
+            }
 
             logger.info(String.format(
                     "吸籌操作成功：買入 %d 股 @ %.2f",
@@ -948,10 +936,10 @@ public class MainForceStrategyWithOrderBook implements Trader {
             }
 
             // 創建並提交賣單
-            Order sellOrder = Order.createLimitSellOrder(limitPrice, volume, this);
-            trackOrderCreation(sellOrder.getId());
-            executeIntent(orderBook, OrderIntent.limit(OrderSide.SELL,
-                    volume, limitPrice, "main force limit sell"));
+            if (!submitTrackedLimitOrder(OrderSide.SELL, volume, limitPrice,
+                    "main force limit sell")) {
+                return 0;
+            }
 
             logger.info(String.format(
                     "賣出操作成功：賣出 %d 股 @ %.2f",
@@ -1006,10 +994,10 @@ public class MainForceStrategyWithOrderBook implements Trader {
                 }
             } else {
                 // 普通限價賣單
-                Order sellOrder = Order.createLimitSellOrder(price, volume, this);
-                trackOrderCreation(sellOrder.getId());
-                executeIntent(orderBook, OrderIntent.limit(OrderSide.SELL,
-                        volume, price, "main force wash limit sell"));
+                if (!submitTrackedLimitOrder(OrderSide.SELL, volume, price,
+                        "main force wash limit sell")) {
+                    return 0;
+                }
 
                 logger.info(String.format(
                         "洗盤操作成功：限價賣出 %d 股 @ %.2f",
@@ -1062,10 +1050,8 @@ public class MainForceStrategyWithOrderBook implements Trader {
                 } else {
                     double px = stock.getPrice() * 1.001; // 小幅抬價
                     px = orderBook.adjustPriceToUnit(px);
-                    Order o = Order.createLimitBuyOrder(px, volume, this);
-                    trackOrderCreation(o.getId());
-                    executeIntent(orderBook, OrderIntent.limit(OrderSide.BUY,
-                            volume, px, "main force limit buy"));
+                    executedVolume = submitTrackedLimitOrder(OrderSide.BUY, volume, px,
+                            "main force limit buy") ? volume : 0;
                 }
             } catch (Exception ex) {
                 var result = executeIntent(orderBook, OrderIntent.market(OrderSide.BUY,
@@ -1079,11 +1065,13 @@ public class MainForceStrategyWithOrderBook implements Trader {
                         "拉抬操作完成：市價買入 %d/%d 股，預計成本上限 %.2f",
                         executedVolume, volume, price * volume
                 ), "MAIN_FORCE_LIFT");
-            } else {
+            } else if (executedVolume > 0) {
                 logger.info(String.format(
                         "拉抬操作成功：限價靠檔買入 %d 股，掛價參考 %.2f",
                         volume, price
                 ), "MAIN_FORCE_LIFT");
+            } else {
+                logger.warn("拉抬操作失敗：限價委託未接受", "MAIN_FORCE_LIFT");
             }
 
             // 因子日誌（主力）
@@ -1101,7 +1089,7 @@ public class MainForceStrategyWithOrderBook implements Trader {
                         effTh, posScale, macdHist, kVal, wall.buyWall, wall.sellWall);
         } catch (Exception ignore) { logOptionalFailure(ignore); }
 
-            return usedMarket ? executedVolume : volume;
+            return executedVolume;
         } catch (Exception e) {
             logger.error(String.format(
                     "拉抬操作異常：拉抬量=%d, 錯誤=%s",
@@ -1145,10 +1133,8 @@ public class MainForceStrategyWithOrderBook implements Trader {
                 } else {
                     double px = stock.getPrice() * 0.999; // 小幅讓價
                     px = orderBook.adjustPriceToUnit(px);
-                    Order o = Order.createLimitSellOrder(px, volume, this);
-                    trackOrderCreation(o.getId());
-                    executeIntent(orderBook, OrderIntent.limit(OrderSide.SELL,
-                            volume, px, "main force limit sell"));
+                    executedVolume = submitTrackedLimitOrder(OrderSide.SELL, volume, px,
+                            "main force limit sell") ? volume : 0;
                 }
             } catch (Exception ex) {
                 var result = executeIntent(orderBook, OrderIntent.market(OrderSide.SELL,
@@ -1162,11 +1148,13 @@ public class MainForceStrategyWithOrderBook implements Trader {
                         "市價賣出完成：實際賣出 %d/%d 股",
                         executedVolume, volume
                 ), "MAIN_FORCE_MARKET_SELL");
-            } else {
+            } else if (executedVolume > 0) {
                 logger.info(String.format(
                         "限價靠檔賣出成功：預計賣出 %d 股",
                         volume
                 ), "MAIN_FORCE_MARKET_SELL");
+            } else {
+                logger.warn("限價靠檔賣出失敗：限價委託未接受", "MAIN_FORCE_MARKET_SELL");
             }
 
             // 因子日誌（主力）
@@ -1184,7 +1172,7 @@ public class MainForceStrategyWithOrderBook implements Trader {
                         effTh, posScale, macdHist, kVal, wall.buyWall, wall.sellWall);
         } catch (Exception ignore) { logOptionalFailure(ignore); }
 
-            return usedMarket ? executedVolume : volume;
+            return executedVolume;
         } catch (Exception e) {
             logger.error(String.format(
                     "市價賣出異常：賣出量=%d, 錯誤=%s",
@@ -1327,7 +1315,13 @@ public class MainForceStrategyWithOrderBook implements Trader {
      * @return 目標價
      */
     public double calculateTargetPrice() {
-        targetPrice = averageCostPrice * (1 + EXPECTED_PROFIT_MARGIN + VOLATILITY_FACTOR * volatility);
+        double currentPrice = stock == null ? 0.0 : stock.getPrice();
+        double absoluteVolatility = model == null
+                ? 0.0 : model.getMarketAnalyzer().calculateVolatility();
+        double relativeVolatility = currentPrice > 0.0 && Double.isFinite(absoluteVolatility)
+                ? Math.max(0.0, absoluteVolatility / currentPrice) : 0.0;
+        targetPrice = averageCostPrice
+                * (1 + EXPECTED_PROFIT_MARGIN + VOLATILITY_FACTOR * relativeVolatility);
         return targetPrice;
     }
 
@@ -1461,13 +1455,6 @@ public class MainForceStrategyWithOrderBook implements Trader {
      */
     public double getAverageCostPrice() {
         return averageCostPrice;
-    }
-
-    /**
-     * 返回交易紀錄 (如需)
-     */
-    public String getTradeLog() {
-        return tradeLog.toString();
     }
 
     /**
@@ -1759,5 +1746,15 @@ public class MainForceStrategyWithOrderBook implements Trader {
         if (orderId != null) {
             orderAges.track(orderId);
         }
+    }
+
+    private boolean submitTrackedLimitOrder(OrderSide side, int quantity, double price, String reason) {
+        var result = executeIntent(orderBook, OrderIntent.limit(side, quantity, price, reason));
+        if (result.accepted() && result.submission() != null) {
+            trackOrderCreation(result.submission().orderId());
+            return true;
+        }
+        logger.warn("限價委託提交失敗：" + result.failureReason(), "MAIN_FORCE_ORDER_SUBMIT");
+        return false;
     }
 }

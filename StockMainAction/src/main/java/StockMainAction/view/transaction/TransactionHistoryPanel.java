@@ -18,10 +18,8 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.Deque;
 import java.util.EnumMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import javax.swing.BorderFactory;
 import javax.swing.JLabel;
@@ -53,7 +51,7 @@ public final class TransactionHistoryPanel extends JPanel {
     private final TransactionStatisticsModel statisticsModel;
     private final TransactionChartModel chartModel;
     private final Deque<Transaction> transactions = new ArrayDeque<>();
-    private final Set<String> seenTransactionIds = new HashSet<>();
+    private final BoundedTransactionIds seenTransactionIds;
     private final AtomicBoolean disposed = new AtomicBoolean();
     private final Timer refreshTimer;
     private final TransactionChartPanel chartPanel;
@@ -78,6 +76,7 @@ public final class TransactionHistoryPanel extends JPanel {
             throw new IllegalArgumentException("maxTransactions must be positive");
         }
         this.maxTransactions = maxTransactions;
+        this.seenTransactionIds = new BoundedTransactionIds(maxTransactions);
         this.statisticsModel = new TransactionStatisticsModel(maxTransactions);
         this.chartModel = new TransactionChartModel(maxChartPoints);
         for (View view : View.values()) {
@@ -102,8 +101,7 @@ public final class TransactionHistoryPanel extends JPanel {
     }
 
     public boolean addTransaction(Transaction transaction) {
-        if (disposed.get() || !isValid(transaction)
-                || !seenTransactionIds.add(transaction.getId())) {
+        if (disposed.get() || !seenTransactionIds.add(transaction)) {
             return false;
         }
         if (transactions.size() == maxTransactions) {
@@ -269,13 +267,8 @@ public final class TransactionHistoryPanel extends JPanel {
         return tables.get(view);
     }
 
-    private static boolean isValid(Transaction transaction) {
-        return transaction != null
-                && transaction.getId() != null
-                && !transaction.getId().isBlank()
-                && Double.isFinite(transaction.getPrice())
-                && transaction.getPrice() > 0
-                && transaction.getVolume() > 0;
+    int getRememberedTransactionIdCount() {
+        return seenTransactionIds.size();
     }
 
     private static boolean isPersonal(Transaction transaction) {

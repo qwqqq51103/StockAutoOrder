@@ -34,4 +34,8 @@ final class BoundedTransactionIds {
     void clear() {
         ids.clear();
     }
+
+    int size() {
+        return ids.size();
+    }
 }

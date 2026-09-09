@@ -10,6 +10,7 @@ import java.time.LocalDateTime;
 import java.time.Clock;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.List;
 import java.util.Queue;
 
@@ -17,6 +18,8 @@ import java.util.Queue;
  * 個人交易統計數據模型
  */
 public class PersonalStatistics {
+
+    private static final int MAX_TRADE_HISTORY = 10_000;
 
     /**
      * 統計時間段枚舉
@@ -116,13 +119,18 @@ public class PersonalStatistics {
     private double maxSingleProfit = 0.0;         // 單筆最大獲利
     private double maxSingleLoss = 0.0;           // 單筆最大虧損
 
+    // 增量統計，避免 UI 每次刷新都掃描完整交易歷史。
+    private double winningProfitSum = 0.0;
+    private double losingProfitAbsoluteSum = 0.0;
+    private final Queue<OpenLot> openHoldingLots = new ArrayDeque<>();
+    private long matchedHoldingMinutes = 0L;
+    private long matchedHoldingShares = 0L;
+
     // 交易記錄
-    private List<TradeRecord> tradeHistory = new ArrayList<>();
+    private final Deque<TradeRecord> tradeHistory = new ArrayDeque<>();
 
     private static final MarketLogger logger = MarketLogger.getInstance();
 
-    // 每日統計記錄（用於計算最大回撤等）
-    private List<Double> dailyPortfolioValues = new ArrayList<>();
     private double highWaterMark = 0.0;
     private final Clock clock;
 
@@ -220,12 +228,14 @@ public class PersonalStatistics {
      * 添加交易記錄（修正版）
      */
     public synchronized void addTradeRecord(String type, int quantity, double price) {
+        LocalDateTime timestamp = LocalDateTime.now(clock);
         double totalAmount = quantity * price;
         double profitLoss = 0.0;
 
         if ("買入".equals(type)) {
             // 更新自維護的平均成本價
             updateSelfMaintainedAvgPrice(quantity, price);
+            openHoldingLots.add(new OpenLot(quantity, timestamp));
         } else if ("賣出".equals(type)) {
             // 計算這筆賣出交易的損益
             double avgCostPriceNow = getAverageCostPriceSafely();
@@ -236,16 +246,22 @@ public class PersonalStatistics {
             totalTrades++;
             if (profitLoss > 0) {
                 winningTrades++;
+                winningProfitSum += profitLoss;
                 if (profitLoss > maxSingleProfit) maxSingleProfit = profitLoss;
             } else if (profitLoss < 0) {
                 losingTrades++;
+                losingProfitAbsoluteSum += Math.abs(profitLoss);
                 if (profitLoss < maxSingleLoss) maxSingleLoss = profitLoss;
             }
+            matchHoldingLots(quantity, timestamp);
         }
 
         // 建立交易記錄
-        TradeRecord record = new TradeRecord(LocalDateTime.now(clock), type, quantity, price, totalAmount, profitLoss);
-        tradeHistory.add(record);
+        TradeRecord record = new TradeRecord(timestamp, type, quantity, price, totalAmount, profitLoss);
+        if (tradeHistory.size() == MAX_TRADE_HISTORY) {
+            tradeHistory.removeFirst();
+        }
+        tradeHistory.addLast(record);
 
         // [FIX] 依記錄的實際日期判斷今日損益，避免跨日後資料錯誤
         if ("賣出".equals(type) && record.getTimestamp().toLocalDate().equals(LocalDate.now(clock))) {
@@ -257,6 +273,22 @@ public class PersonalStatistics {
 
         // 重新計算統計數據
         recalculateStats();
+    }
+
+    private void matchHoldingLots(int quantity, LocalDateTime sellTimestamp) {
+        int remaining = quantity;
+        while (remaining > 0 && !openHoldingLots.isEmpty()) {
+            OpenLot lot = openHoldingLots.peek();
+            int matched = Math.min(remaining, lot.quantity);
+            long minutes = java.time.Duration.between(lot.timestamp, sellTimestamp).toMinutes();
+            matchedHoldingMinutes += Math.max(0L, minutes) * matched;
+            matchedHoldingShares += matched;
+            lot.quantity -= matched;
+            remaining -= matched;
+            if (lot.quantity == 0) {
+                openHoldingLots.poll();
+            }
+        }
     }
 
     /**
@@ -299,8 +331,6 @@ public class PersonalStatistics {
                 }
             }
 
-            // 記錄每日投資組合價值
-            dailyPortfolioValues.add(currentPortfolioValue);
         } catch (Exception e) {
             logger.warn("更新投資組合價值失敗：" + e.getMessage(), "PERSONAL_STATS");
         }
@@ -348,6 +378,38 @@ public class PersonalStatistics {
     }
 
     /**
+     * 取得指定期間最新的有限筆數，並以新到舊排序。
+     * 完整歷史仍由 {@link #getTradesByPeriod(StatsPeriod)} 與
+     * {@link #getTradeHistory()} 提供，不影響匯出語意。
+     */
+    public synchronized List<TradeRecord> getRecentTradesByPeriod(StatsPeriod period, int limit) {
+        if (limit <= 0 || tradeHistory.isEmpty()) {
+            return new ArrayList<>();
+        }
+
+        LocalDateTime cutoff = null;
+        LocalDateTime now = LocalDateTime.now(clock);
+        if (period == StatsPeriod.TODAY) {
+            cutoff = now.toLocalDate().atStartOfDay();
+        } else if (period == StatsPeriod.THIS_WEEK) {
+            cutoff = now.minusDays(7);
+        } else if (period == StatsPeriod.THIS_MONTH) {
+            cutoff = now.minusDays(30);
+        }
+
+        List<TradeRecord> result = new ArrayList<>(Math.min(limit, tradeHistory.size()));
+        java.util.Iterator<TradeRecord> iterator = tradeHistory.descendingIterator();
+        while (iterator.hasNext() && result.size() < limit) {
+            TradeRecord record = iterator.next();
+            if (cutoff != null && !record.getTimestamp().isAfter(cutoff)) {
+                break;
+            }
+            result.add(record);
+        }
+        return result;
+    }
+
+    /**
      * 重新計算今日損益（依各記錄的實際時間戳過濾，可在跨日後呼叫）
      */
     public synchronized void recalculateTodayProfitLoss() {
@@ -372,8 +434,12 @@ public class PersonalStatistics {
         avgProfitPerTrade = 0.0;
         maxSingleProfit = 0.0;
         maxSingleLoss = 0.0;
+        winningProfitSum = 0.0;
+        losingProfitAbsoluteSum = 0.0;
+        openHoldingLots.clear();
+        matchedHoldingMinutes = 0L;
+        matchedHoldingShares = 0L;
         tradeHistory.clear();
-        dailyPortfolioValues.clear();
         highWaterMark = initialCash;
 
         // 🆕 重置自維護的數據
@@ -510,21 +576,8 @@ public class PersonalStatistics {
     }
 
     public synchronized double getPayoffRatio() {
-        double winSum = 0.0;
-        double lossSum = 0.0;
-        int wins = 0;
-        int losses = 0;
-        for (TradeRecord record : tradeHistory) {
-            if (record.getProfitLoss() > 0) {
-                winSum += record.getProfitLoss();
-                wins++;
-            } else if (record.getProfitLoss() < 0) {
-                lossSum += Math.abs(record.getProfitLoss());
-                losses++;
-            }
-        }
-        double avgWin = wins > 0 ? winSum / wins : 0.0;
-        double avgLoss = losses > 0 ? lossSum / losses : 0.0;
+        double avgWin = winningTrades > 0 ? winningProfitSum / winningTrades : 0.0;
+        double avgLoss = losingTrades > 0 ? losingProfitAbsoluteSum / losingTrades : 0.0;
         if (avgLoss <= 0.0) {
             return avgWin > 0.0 ? 999.0 : 0.0;
         }
@@ -532,29 +585,7 @@ public class PersonalStatistics {
     }
 
     public synchronized double getAverageHoldingMinutes() {
-        Queue<OpenLot> openLots = new ArrayDeque<>();
-        long matchedMinutes = 0;
-        int matchedLots = 0;
-        for (TradeRecord record : tradeHistory) {
-            if ("買入".equals(record.getType())) {
-                openLots.add(new OpenLot(record.getQuantity(), record.getTimestamp()));
-            } else if ("賣出".equals(record.getType())) {
-                int remaining = record.getQuantity();
-                while (remaining > 0 && !openLots.isEmpty()) {
-                    OpenLot lot = openLots.peek();
-                    int matched = Math.min(remaining, lot.quantity);
-                    long minutes = java.time.Duration.between(lot.timestamp, record.getTimestamp()).toMinutes();
-                    matchedMinutes += Math.max(0, minutes) * matched;
-                    matchedLots += matched;
-                    lot.quantity -= matched;
-                    remaining -= matched;
-                    if (lot.quantity <= 0) {
-                        openLots.poll();
-                    }
-                }
-            }
-        }
-        return matchedLots == 0 ? 0.0 : matchedMinutes / (double) matchedLots;
+        return matchedHoldingShares == 0L ? 0.0 : matchedHoldingMinutes / (double) matchedHoldingShares;
     }
 
     public synchronized String getTradeIntensityWarning() {
@@ -588,7 +619,4 @@ public class PersonalStatistics {
         return new ArrayList<>(tradeHistory);
     }
 
-    public synchronized List<Double> getDailyPortfolioValues() {
-        return new ArrayList<>(dailyPortfolioValues);
-    }
 }

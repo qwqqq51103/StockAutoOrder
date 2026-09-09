@@ -6,11 +6,10 @@ import StockMainAction.model.core.MatchingMode;
 import StockMainAction.model.core.OrderBook;
 import StockMainAction.model.core.Order;
 import StockMainAction.model.core.PriceAlert;
-import StockMainAction.model.game.AchievementTracker;
+import StockMainAction.model.game.CompetitionStanding;
+import StockMainAction.model.game.CompetitionTracker;
 import StockMainAction.model.game.GameMode;
 import StockMainAction.model.game.GameSettings;
-import StockMainAction.model.game.MarketWatchlist;
-import StockMainAction.model.game.MissionTracker;
 import StockMainAction.model.game.RiskOrder;
 import StockMainAction.model.game.RiskOrderManager;
 import StockMainAction.model.game.ScenarioEventEngine;
@@ -67,15 +66,11 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
     private QuickTradeManager quickTradeManager;
     private final PersonalTradeCoordinator tradeCoordinator;
     private final MarketInterventionService interventionService;
-    private final MissionTracker missionTracker;
-    private final AchievementTracker achievementTracker;
+    private final CompetitionTracker competitionTracker;
     private final ScenarioEventEngine scenarioEventEngine;
     private final RiskOrderManager riskOrderManager;
-    private final MarketWatchlist marketWatchlist;
-    private ScenarioEventEngine.Bias currentEventBias = ScenarioEventEngine.Bias.NEUTRAL;
     private GameSettings gameSettings;
-    private int latestGameScore;
-    private String latestGameRank = "-";
+    private volatile List<CompetitionStanding> latestStandings = List.of();
     private String latestScenarioEventText = "尚無事件";
     private final TradeExecutedListener personalTradeListener = this::recordPersonalTrade;
     private final StockMarketModel.TransactionListener tapeTransactionListener = this::forwardTransactionToTape;
@@ -104,12 +99,9 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
                 : gameSettings;
         this.tradeCoordinator = new PersonalTradeCoordinator(model);
         this.interventionService = new MarketInterventionService(model);
-        this.missionTracker = new MissionTracker();
-        this.achievementTracker = new AchievementTracker();
+        this.competitionTracker = new CompetitionTracker();
         this.scenarioEventEngine = new ScenarioEventEngine(this.gameSettings.getSeed());
         this.riskOrderManager = new RiskOrderManager();
-        this.marketWatchlist = new MarketWatchlist(this.gameSettings.getSeed(),
-                model.getStock() == null ? 10.0 : model.getStock().getPrice());
         this.controlView.setPerformanceModeListener(this.mainView::applyPerfMode);
 
         // 將模型注入主視圖，供工具列事件直接呼叫模型參數
@@ -241,10 +233,18 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
             public void onSaveSettings() {
                 saveGameSettings();
             }
+
+            @Override
+            public void onAiSettingsChanged(boolean enabled, int eliteBotCount) {
+                gameSettings = gameSettings.withAiOpponents(enabled, eliteBotCount);
+                model.configureEliteBots(enabled, eliteBotCount);
+                updateCompetition();
+            }
         });
+        model.configureEliteBots(gameSettings.isAiApiEnabled(), gameSettings.getEliteBotCount());
         applyGameMode(gameSettings.getMode());
         applySimulationSpeed(gameSettings.getSpeed());
-        updateGameProgress();
+        updateCompetition();
     }
 
     private void initializeRiskControl() {
@@ -291,6 +291,7 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
         List<RiskOrder.Trigger> triggers = riskOrderManager.evaluate(price, holdings);
         for (RiskOrder.Trigger trigger : triggers) {
             TradeOutcome result = tradeCoordinator.marketSell(trigger.quantity());
+            riskOrderManager.completeTrigger(trigger.id(), result.filledQuantity());
             if (result.successful()) {
                 mainView.appendToInfoArea(String.format(
                         "風控觸發：%s %s，市價賣出 %d 股，均價 %.2f。",
@@ -300,7 +301,7 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
             }
         }
         if (!triggers.isEmpty()) {
-            updateGameProgress();
+            updateCompetition();
         }
         updateRiskPanel();
     }
@@ -331,11 +332,13 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
     }
 
     private void syncMainGameHeader() {
+        CompetitionStanding player = latestStandings.stream().filter(CompetitionStanding::human).findFirst().orElse(null);
+        CompetitionStanding leader = latestStandings.isEmpty() ? null : latestStandings.get(0);
         mainView.updateGameHeader(gameSettings.getMode().getDisplayName(),
                 gameSettings.getSpeed().getDisplayName(),
                 gameSettings.getSeed(),
-                latestGameScore,
-                latestGameRank,
+                player == null ? 0 : player.rank(),
+                leader == null ? "-" : leader.traderId(),
                 latestScenarioEventText);
     }
 
@@ -345,13 +348,13 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
                 model.setEventParams(80, 4, 70, "一般");
                 model.setRetailStrategyConfig(new StockMarketModel.RetailStrategyConfig(
                         StockMarketModel.RetailLogicModel.CONSERVATIVE,
-                        0.02, 0.003, 0.006, 28.0, 72.0, 0.24, 0.025, 5, 15));
+                        0.02, 3.0, 0.006, 28.0, 72.0, 0.24, 0.025, 5, 15));
             }
             case PRO -> {
                 model.setEventParams(55, 3, 62, "新聞");
                 model.setRetailStrategyConfig(new StockMarketModel.RetailStrategyConfig(
                         StockMarketModel.RetailLogicModel.MIXED,
-                        0.04, 0.008, 0.010, 30.0, 70.0, 0.18, 0.02, 2, 8));
+                        0.04, 7.0, 0.010, 30.0, 70.0, 0.18, 0.02, 2, 8));
             }
             case SANDBOX -> {
                 model.setEventParams(60, 3, 65, "一般");
@@ -391,19 +394,13 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
         }
     }
 
-    private void updateGameProgress() {
+    private void updateCompetition() {
         GameDashboardPanel panel = controlView.getGameDashboardPanel();
         if (panel == null) {
             return;
         }
-        PersonalStatistics stats = personalStatsMgr.map(PersonalStatisticsManager::getStatistics).orElse(null);
-        List<MissionTracker.MissionSnapshot> missions = missionTracker.evaluate(model, stats);
-        List<String> achievements = achievementTracker.evaluate(model, stats);
-        int score = calculateGameScore(stats, missions, achievements);
-        latestGameScore = score;
-        latestGameRank = calculateRank(score);
-        panel.updateProgress(missions, achievements, score, latestGameRank);
-        panel.updateWatchlist(marketWatchlist.snapshot(model.getTimeStep()));
+        latestStandings = competitionTracker.update(model.getTraderSnapshots());
+        panel.updateCompetition(latestStandings, model.getEliteAiStatus());
         syncMainGameHeader();
     }
 
@@ -414,10 +411,7 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
         }
         ScenarioEventEngine.ScenarioEvent event = scenarioEventEngine.nextEvent(model.getTimeStep());
         if (event != null) {
-            currentEventBias = event.bias();
             applyScenarioEvent(event);
-            controlView.getGameDashboardPanel().updateWatchlist(
-                    marketWatchlist.update(model.getTimeStep(), currentEventBias));
             String text = "事件：" + event.displayText();
             latestScenarioEventText = event.displayText();
             panel.appendEvent(text);
@@ -432,50 +426,25 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
                 model.setEventParams(60, 3, 60, "新聞");
                 model.setRetailStrategyConfig(new StockMarketModel.RetailStrategyConfig(
                         StockMarketModel.RetailLogicModel.TREND_FOLLOW,
-                        0.04, 0.006, 0.008, 32.0, 72.0, 0.18, 0.02, 2, 8));
+                        0.04, 6.0, 0.008, 32.0, 72.0, 0.18, 0.02, 2, 8));
             }
             case BEARISH -> {
                 model.setEventParams(60, 3, 70, "財報");
                 model.setRetailStrategyConfig(new StockMarketModel.RetailStrategyConfig(
                         StockMarketModel.RetailLogicModel.CONSERVATIVE,
-                        0.02, 0.003, 0.006, 28.0, 68.0, 0.24, 0.025, 5, 15));
+                        0.02, 3.0, 0.006, 28.0, 68.0, 0.24, 0.025, 5, 15));
             }
             case VOLATILE -> {
                 model.setEventParams(45, 2, 68, "新聞");
                 model.setRetailStrategyConfig(new StockMarketModel.RetailStrategyConfig(
                         StockMarketModel.RetailLogicModel.MIXED,
-                        0.025, 0.009, 0.010, 30.0, 70.0, 0.20, 0.02, 3, 12));
+                        0.025, 9.0, 0.010, 30.0, 70.0, 0.20, 0.02, 3, 12));
             }
             case NEUTRAL -> {
                 model.setEventParams(80, 4, 65, "一般");
                 model.setRetailStrategyConfig(StockMarketModel.RetailStrategyConfig.defaults());
             }
         }
-    }
-
-    private int calculateGameScore(PersonalStatistics stats,
-            List<MissionTracker.MissionSnapshot> missions, List<String> achievements) {
-        if (gameSettings.getMode() == GameMode.SANDBOX || stats == null) {
-            return 0;
-        }
-        long completedMissions = missions.stream().filter(MissionTracker.MissionSnapshot::completed).count();
-        double raw = stats.getReturnRate() * 100.0
-                - stats.getMaxDrawdown() * 8.0
-                + completedMissions * 250.0
-                + achievements.size() * 100.0
-                + Math.min(300.0, stats.getTotalTrades() * 12.0);
-        return Math.max(0, (int) Math.round(raw * gameSettings.getMode().getScoreMultiplier()));
-    }
-
-    private String calculateRank(int score) {
-        if (gameSettings.getMode() == GameMode.SANDBOX) {
-            return "沙盒";
-        }
-        if (score >= 1500) return "S";
-        if (score >= 1000) return "A";
-        if (score >= 650) return "B";
-        if (score >= 300) return "C";
-        return "D";
     }
 
     /**
@@ -627,42 +596,6 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
             // 添加詳細日誌
             logger.info("初始化撮合引擎面板：當前模式=" + currentMode, "MATCHING_ENGINE");
 
-            // 設置應用按鈕監聽器，並添加詳細日誌
-            panel.setApplyButtonListener(e -> {
-                try {
-                    MatchingMode selectedMode = panel.getSelectedMatchingMode();
-                    logger.info("嘗試更改撮合模式：" + selectedMode, "MATCHING_ENGINE");
-
-                    // 確保 OrderBook 實例有效
-                    if (model.getOrderBook() == null) {
-                        logger.error("OrderBook 實例為 null", "MATCHING_ENGINE");
-                        return;
-                    }
-
-                    // 設置撮合模式
-                    model.getOrderBook().setMatchingMode(selectedMode);
-                    panel.updateCurrentMode(selectedMode);
-
-                    // 設置隨機切換和流動性參數
-                    boolean randomSwitching = panel.isRandomModeSwitchingEnabled();
-                    double probability = panel.getRandomModeSwitchingProbability();
-                    double liquidityFactor = panel.getLiquidityFactor();
-
-                    model.getOrderBook().setRandomModeSwitching(randomSwitching, probability);
-                    model.getOrderBook().setLiquidityFactor(liquidityFactor);
-
-                    // 記錄成功的操作
-                    logger.info("成功更改撮合設置：模式=" + selectedMode
-                            + ", 隨機切換=" + (randomSwitching ? "啟用" : "禁用")
-                            + ", 切換概率=" + probability
-                            + ", 流動性=" + liquidityFactor, "MATCHING_ENGINE");
-
-                    // 通知用戶
-                    model.sendInfoMessage("撮合設置已更新：模式=" + selectedMode);
-                } catch (Exception ex) {
-                    logger.error("更改撮合模式時發生錯誤：" + ex.getMessage(), "MATCHING_ENGINE");
-                }
-            });
         } else {
             logger.error("OrderBook 實例為 null", "CONTROLLER_INIT");
         }
@@ -870,8 +803,7 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
         });
         GameDashboardPanel gamePanel = controlView.getGameDashboardPanel();
         if (model.getTimeStep() % 5 == 0 && gamePanel != null) {
-            gamePanel.updateWatchlist(marketWatchlist.update(model.getTimeStep(), currentEventBias));
-            updateGameProgress();
+            updateCompetition();
         }
         evaluateRiskOrders(price);
         maybeTriggerScenarioEvent();
@@ -879,6 +811,12 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
 
     @Override
     public void onTechnicalIndicatorsUpdated(double volatility, double rsi, double wap) {
+        mainView.updateTechnicalIndicators(model.getTimeStep(), volatility, rsi, wap);
+
+        // 統計表格與損益圖不需要每 tick 全量重建。
+        if (model.getTimeStep() % 5 != 0) {
+            return;
+        }
         // 同時更新損益圖表
         mainView.updateProfitChart(
                 model.getAverageRetailCash(),
@@ -1255,7 +1193,7 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
             }
             SwingUtilities.invokeLater(() ->
                     controlView.getPersonalStatsPanel().updateStatistics(manager.getStatistics()));
-            updateGameProgress();
+            updateCompetition();
         });
     }
 

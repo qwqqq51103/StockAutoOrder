@@ -2,6 +2,7 @@ package StockMainAction.view;
 
 import StockMainAction.model.core.Order;
 import StockMainAction.model.core.OrderBook;
+import StockMainAction.model.core.OrderBookVolumeSnapshot;
 import StockMainAction.model.core.Transaction; // [UI] 內外盤依逐筆成交
 import StockMainAction.view.components.OrderBookTable;
 import StockMainAction.util.logging.MarketLogger;
@@ -283,22 +284,23 @@ public class OrderBookView {
         double[] buyPrices = fiveLevels[0];
         double[] sellPrices = fiveLevels[1];
         double tolerance = orderBook.getTickSize(currentPrice) * 0.5;
+        OrderBookVolumeSnapshot volumes = orderBook.getVolumesAtPrices(
+                buyPrices, sellPrices, tolerance);
+        int[] buyVolumes = volumes.buyVolumes();
+        int[] sellVolumes = volumes.sellVolumes();
 
         // 顯示台股五檔（已合併相同價格的訂單）
         for (int i = 0; i < 5; i++) {
             int rowIndex = i + 2;
             
-            int buyVol = orderBook.getBuyVolumeAtPrice(buyPrices[i], tolerance);
-            int sellVol = orderBook.getSellVolumeAtPrice(sellPrices[i], tolerance);
-            
             // 買單資訊（左側）- 數量為0時也顯示0
-            updatedData[rowIndex][0] = buyVol;
+            updatedData[rowIndex][0] = buyVolumes[i];
             updatedData[rowIndex][1] = String.format("%.2f", buyPrices[i]);
             updatedData[rowIndex][2] = "買" + (i + 1);
             
             // 賣單資訊（右側）- 數量為0時也顯示0
             updatedData[rowIndex][3] = String.format("%.2f", sellPrices[i]);
-            updatedData[rowIndex][4] = sellVol;
+            updatedData[rowIndex][4] = sellVolumes[i];
             updatedData[rowIndex][5] = "賣" + (i + 1);
         }
 

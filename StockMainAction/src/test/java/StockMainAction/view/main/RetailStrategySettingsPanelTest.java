@@ -20,7 +20,7 @@ public class RetailStrategySettingsPanelTest {
         RetailStrategyConfig config = new RetailStrategyConfig(
                 RetailLogicModel.TREND_FOLLOW,
                 0.07,
-                0.03,
+                8.0,
                 0.012,
                 25.0,
                 76.0,
@@ -34,7 +34,7 @@ public class RetailStrategySettingsPanelTest {
 
         assertEquals(RetailLogicModel.TREND_FOLLOW, actual.model);
         assertEquals(0.07, actual.riskPerTrade, 0.0001);
-        assertEquals(0.03, actual.randomTradeProb, 0.0001);
+        assertEquals(8.0, actual.opportunityEventsPerMinute, 0.0001);
         assertEquals(0.012, actual.spreadLimitRatio, 0.0001);
         assertEquals(12, actual.minTradeWaitTicks);
         assertEquals("趨勢追隨", panel.selectedLabel());

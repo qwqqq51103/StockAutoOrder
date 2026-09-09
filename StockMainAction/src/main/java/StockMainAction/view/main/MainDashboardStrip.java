@@ -16,11 +16,11 @@ import javax.swing.SwingUtilities;
  * switch to the separate control window.</p>
  */
 public final class MainDashboardStrip extends JPanel {
-    private final JLabel modeValue = createValueLabel("新手模式");
+    private final JLabel modeValue = createValueLabel("休閒對戰");
     private final JLabel speedValue = createValueLabel("1x");
     private final JLabel seedValue = createValueLabel("-");
-    private final JLabel scoreValue = createValueLabel("0");
-    private final JLabel rankValue = createValueLabel("-");
+    private final JLabel playerRankValue = createValueLabel("-");
+    private final JLabel leaderValue = createValueLabel("-");
     private final JLabel eventValue = createValueLabel("尚無事件");
 
     public MainDashboardStrip() {
@@ -34,8 +34,8 @@ public final class MainDashboardStrip extends JPanel {
         left.add(createMetric("模式", modeValue));
         left.add(createMetric("速度", speedValue));
         left.add(createMetric("Seed", seedValue));
-        left.add(createMetric("分數", scoreValue));
-        left.add(createMetric("評級", rankValue));
+        left.add(createMetric("玩家排名", playerRankValue));
+        left.add(createMetric("領先者", leaderValue));
 
         JPanel right = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
         right.setOpaque(false);
@@ -48,13 +48,13 @@ public final class MainDashboardStrip extends JPanel {
         add(right, BorderLayout.EAST);
     }
 
-    public void update(String mode, String speed, long seed, int score, String rank, String event) {
+    public void update(String mode, String speed, long seed, int playerRank, String leader, String event) {
         Runnable task = () -> {
-            modeValue.setText(nonBlank(mode, "新手模式"));
+            modeValue.setText(nonBlank(mode, "休閒對戰"));
             speedValue.setText(nonBlank(speed, "1x"));
             seedValue.setText(Long.toString(seed));
-            scoreValue.setText(Integer.toString(Math.max(0, score)));
-            rankValue.setText(nonBlank(rank, "-"));
+            playerRankValue.setText(playerRank <= 0 ? "-" : Integer.toString(playerRank));
+            leaderValue.setText(nonBlank(leader, "-"));
             eventValue.setText(nonBlank(event, "尚無事件"));
         };
         if (SwingUtilities.isEventDispatchThread()) {
@@ -65,7 +65,7 @@ public final class MainDashboardStrip extends JPanel {
     }
 
     public void setMode(String mode) {
-        update(mode, speedValue.getText(), parseSeed(), parseScore(), rankValue.getText(), eventValue.getText());
+        update(mode, speedValue.getText(), parseSeed(), parsePlayerRank(), leaderValue.getText(), eventValue.getText());
     }
 
     private long parseSeed() {
@@ -76,9 +76,9 @@ public final class MainDashboardStrip extends JPanel {
         }
     }
 
-    private int parseScore() {
+    private int parsePlayerRank() {
         try {
-            return Integer.parseInt(scoreValue.getText());
+            return Integer.parseInt(playerRankValue.getText());
         } catch (NumberFormatException ex) {
             return 0;
         }

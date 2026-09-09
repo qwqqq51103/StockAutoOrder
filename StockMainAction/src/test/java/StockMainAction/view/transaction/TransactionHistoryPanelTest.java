@@ -73,7 +73,7 @@ public class TransactionHistoryPanelTest {
     }
 
     @Test
-    public void rejectsVeryOldReplayAfterVisibleRowsHaveBeenEvicted() throws Exception {
+    public void boundsDeduplicationWindowAndAllowsReplayAfterExpiry() throws Exception {
         onEdt(() -> {
             TransactionHistoryPanel panel = new TransactionHistoryPanel(3, 2);
             Transaction first = TransactionModelsTest.transaction("original", 10.0, 1);
@@ -81,7 +81,9 @@ public class TransactionHistoryPanelTest {
             for (int index = 0; index < 4_200; index++) {
                 panel.addTransaction(TransactionModelsTest.transaction("later-" + index, 11.0, 1));
             }
-            assertFalse(panel.addTransaction(first));
+            assertEquals(4_096, panel.getRememberedTransactionIdCount());
+            assertTrue(panel.addTransaction(first));
+            assertEquals(4_096, panel.getRememberedTransactionIdCount());
             assertEquals(3, panel.getTransactions().size());
             panel.dispose();
         });

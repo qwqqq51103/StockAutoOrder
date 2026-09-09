@@ -52,19 +52,22 @@ public final class UiUpdateCoordinator implements AutoCloseable {
             batch = new LinkedHashMap<>(pending);
             pending.clear();
         }
-        batch.values().forEach(Runnable::run);
+        for (Runnable update : batch.values()) {
+            if (closed) return;
+            update.run();
+        }
     }
 
     private void armTimer() {
         if (closed) return;
         if (SwingUtilities.isEventDispatchThread()) {
-            timer.restart();
+            if (!closed && !timer.isRunning()) timer.start();
             return;
         }
         if (dispatchPending.compareAndSet(false, true)) {
             SwingUtilities.invokeLater(() -> {
                 dispatchPending.set(false);
-                if (!closed) timer.restart();
+                if (!closed && !timer.isRunning()) timer.start();
             });
         }
     }

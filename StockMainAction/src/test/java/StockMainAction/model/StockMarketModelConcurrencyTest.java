@@ -1,6 +1,9 @@
 package StockMainAction.model;
 
+import StockMainAction.model.bot.BotDecision;
+import StockMainAction.model.bot.MarketSnapshot;
 import StockMainAction.model.core.Order;
+import StockMainAction.model.core.OrderType;
 import StockMainAction.model.core.Trader;
 import StockMainAction.model.core.Transaction;
 import StockMainAction.model.user.UserAccount;
@@ -15,12 +18,114 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.swing.SwingUtilities;
 import org.junit.Test;
 
 import static org.junit.Assert.*;
 
 public class StockMarketModelConcurrencyTest {
+    @Test
+    public void marketWideOpportunityRateScalesWithTickDuration() {
+        assertEquals(5.0 / 60.0,
+                StockMarketModel.expectedRetailEventsPerTick(5.0, 1_000), 0.000001);
+        assertEquals(5.0 / 600.0,
+                StockMarketModel.expectedRetailEventsPerTick(5.0, 100), 0.000001);
+    }
+
+    @Test
+    public void initializedRetailBotCanSubmitDecisionToSharedOrderBook() {
+        StockMarketModel model = new StockMarketModel(42L,
+                Clock.fixed(Instant.parse("2026-01-01T00:00:00Z"), ZoneOffset.UTC));
+        RetailInvestorAI retail = model.getRetailInvestors().get(0);
+        double price = model.getStock().getPrice();
+        MarketSnapshot snapshot = new MarketSnapshot(20, price, price, 50.0, 0.0, 0.0,
+                price, price + 0.01, 1_000, 1_000, retail.getAccount().getAvailableFunds(), 0);
+        BotDecision decision = new BotDecision(BotDecision.Action.BUY, OrderType.LIMIT,
+                0.004, 0, 0.62, "bootstrap test");
+
+        assertTrue(retail.executeBotDecision(decision, snapshot));
+        assertTrue(model.getOrderBook().getBuyOrders().stream()
+                .anyMatch(order -> order.getTrader() == retail));
+        model.close();
+    }
+
+    @Test
+    public void retailBotBuyOrdersReserveAndRespectFifteenPercentHardLimit() {
+        StockMarketModel model = new StockMarketModel(42L,
+                Clock.fixed(Instant.parse("2026-01-01T00:00:00Z"), ZoneOffset.UTC));
+        RetailInvestorAI retail = model.getRetailInvestors().get(0);
+        double price = model.getStock().getPrice();
+        MarketSnapshot snapshot = new MarketSnapshot(20, price, price, 50.0, 0.0, 0.0,
+                price, price + 0.01, 1_000, 1_000,
+                retail.getAccount().getAvailableFunds(), 0);
+        BotDecision oversized = new BotDecision(BotDecision.Action.BUY, OrderType.LIMIT,
+                0.25, -1, 0.90, "hard-limit test");
+
+        assertTrue(retail.executeBotDecision(oversized, snapshot));
+        long firstReserved = model.getOrderBook().getBuyOrders().stream()
+                .filter(order -> order.getTrader() == retail)
+                .mapToLong(Order::getVolume)
+                .sum();
+        assertTrue(firstReserved > 0);
+        assertTrue(firstReserved <= 75_000);
+
+        assertTrue(retail.executeBotDecision(oversized, snapshot));
+        long afterSecondAttempt = model.getOrderBook().getBuyOrders().stream()
+                .filter(order -> order.getTrader() == retail)
+                .mapToLong(Order::getVolume)
+                .sum();
+        assertEquals(firstReserved, afterSecondAttempt);
+        model.close();
+    }
+
+    @Test
+    public void labelRefreshDoesNotResamplePriceOrIndicators() throws Exception {
+        Clock clock = Clock.fixed(Instant.parse("2026-01-01T00:00:00Z"), ZoneOffset.UTC);
+        StockMarketModel model = new StockMarketModel(42L, clock);
+        CountingModelListener listener = new CountingModelListener();
+        model.addModelListener(listener);
+
+        model.updateLabels();
+        SwingUtilities.invokeAndWait(() -> { });
+
+        assertEquals(0, listener.priceUpdates.get());
+        assertEquals(0, listener.indicatorUpdates.get());
+        assertEquals(1, listener.marketStateUpdates.get());
+        assertEquals(1, listener.userAccountUpdates.get());
+        assertEquals(0, listener.orderBookUpdates.get());
+        assertTrue(Double.isNaN(model.getLastMacdHist()));
+        model.close();
+    }
+
+    @Test
+    public void orderBookRefreshUpdatesAccountsAndBookWithoutResamplingIndicators() throws Exception {
+        Clock clock = Clock.fixed(Instant.parse("2026-01-01T00:00:00Z"), ZoneOffset.UTC);
+        StockMarketModel model = new StockMarketModel(42L, clock);
+        CountingModelListener listener = new CountingModelListener();
+        model.addModelListener(listener);
+
+        assertTrue(model.executeLimitBuyResult(1, model.getStock().getPrice()).accepted());
+        SwingUtilities.invokeAndWait(() -> { });
+
+        assertEquals(0, listener.priceUpdates.get());
+        assertEquals(0, listener.indicatorUpdates.get());
+        assertEquals(1, listener.marketStateUpdates.get());
+        assertEquals(1, listener.userAccountUpdates.get());
+        assertEquals(1, listener.orderBookUpdates.get());
+        assertTrue(Double.isNaN(model.getLastMacdHist()));
+        model.close();
+    }
+
+    @Test
+    public void initialInventoryIncludesNoiseTraders() {
+        Clock clock = Clock.fixed(Instant.parse("2026-01-01T00:00:00Z"), ZoneOffset.UTC);
+        StockMarketModel model = new StockMarketModel(42L, clock);
+
+        assertEquals(650_000, model.calculateMarketInventory());
+        model.close();
+    }
+
     @Test
     public void concurrentStartAndStopLeaveSimulationStopped() throws Exception {
         Clock clock = Clock.fixed(Instant.parse("2026-01-01T00:00:00Z"), ZoneOffset.UTC);
@@ -98,5 +203,33 @@ public class StockMarketModelConcurrencyTest {
         @Override public String getTraderType() { return type; }
         @Override public void updateAfterTransaction(String side, int volume, double price) { }
         @Override public void updateAverageCostPrice(String side, int volume, double price) { }
+    }
+
+    private static final class CountingModelListener implements StockMarketModel.ModelListener {
+        private final AtomicInteger priceUpdates = new AtomicInteger();
+        private final AtomicInteger indicatorUpdates = new AtomicInteger();
+        private final AtomicInteger marketStateUpdates = new AtomicInteger();
+        private final AtomicInteger userAccountUpdates = new AtomicInteger();
+        private final AtomicInteger orderBookUpdates = new AtomicInteger();
+
+        @Override public void onPriceChanged(double price, double sma) { priceUpdates.incrementAndGet(); }
+        @Override public void onTechnicalIndicatorsUpdated(double volatility, double rsi, double wap) {
+            indicatorUpdates.incrementAndGet();
+        }
+        @Override public void onMACDUpdated(double macdLine, double signalLine, double histogram) { }
+        @Override public void onBollingerBandsUpdated(double upperBand, double middleBand, double lowerBand) { }
+        @Override public void onKDJUpdated(double kValue, double dValue, double jValue) { }
+        @Override public void onVolumeUpdated(int volume) { }
+        @Override public void onMarketStateChanged(double retailCash, int retailStocks,
+                double mainForceCash, int mainForceStocks, double targetPrice,
+                double avgCostPrice, double funds, int inventory) {
+            marketStateUpdates.incrementAndGet();
+        }
+        @Override public void onUserAccountUpdated(int stockQuantity, double cash,
+                double avgPrice, double targetPrice) {
+            userAccountUpdates.incrementAndGet();
+        }
+        @Override public void onInfoMessage(String message) { }
+        @Override public void onOrderBookChanged() { orderBookUpdates.incrementAndGet(); }
     }
 }

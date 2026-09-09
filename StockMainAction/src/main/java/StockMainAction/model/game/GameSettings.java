@@ -16,11 +16,20 @@ public final class GameSettings {
     private final long seed;
     private final GameMode mode;
     private final SimulationSpeed speed;
+    private final boolean aiApiEnabled;
+    private final int eliteBotCount;
 
     public GameSettings(long seed, GameMode mode, SimulationSpeed speed) {
+        this(seed, mode, speed, false, 3);
+    }
+
+    public GameSettings(long seed, GameMode mode, SimulationSpeed speed,
+            boolean aiApiEnabled, int eliteBotCount) {
         this.seed = seed;
         this.mode = mode == null ? GameMode.BEGINNER : mode;
         this.speed = speed == null ? SimulationSpeed.NORMAL : speed;
+        this.aiApiEnabled = aiApiEnabled;
+        this.eliteBotCount = Math.max(0, Math.min(3, eliteBotCount));
     }
 
     public static GameSettings load(String[] args) {
@@ -40,7 +49,9 @@ public final class GameSettings {
         long seed = parseLong(props.getProperty("seed"), defaultSeed);
         GameMode mode = parseEnum(GameMode.class, props.getProperty("mode"), GameMode.BEGINNER);
         SimulationSpeed speed = parseEnum(SimulationSpeed.class, props.getProperty("speed"), SimulationSpeed.NORMAL);
-        return new GameSettings(seed, mode, speed);
+        boolean aiApiEnabled = Boolean.parseBoolean(props.getProperty("aiApiEnabled", "false"));
+        int eliteBotCount = (int) parseLong(props.getProperty("eliteBotCount"), 3L);
+        return new GameSettings(seed, mode, speed, aiApiEnabled, eliteBotCount);
     }
 
     public void save() throws IOException {
@@ -50,17 +61,23 @@ public final class GameSettings {
         props.setProperty("seed", Long.toString(seed));
         props.setProperty("mode", mode.name());
         props.setProperty("speed", speed.name());
+        props.setProperty("aiApiEnabled", Boolean.toString(aiApiEnabled));
+        props.setProperty("eliteBotCount", Integer.toString(eliteBotCount));
         try (OutputStream output = Files.newOutputStream(file)) {
             props.store(output, "StockMainAction game settings");
         }
     }
 
     public GameSettings withMode(GameMode nextMode) {
-        return new GameSettings(seed, nextMode, speed);
+        return new GameSettings(seed, nextMode, speed, aiApiEnabled, eliteBotCount);
     }
 
     public GameSettings withSpeed(SimulationSpeed nextSpeed) {
-        return new GameSettings(seed, mode, nextSpeed);
+        return new GameSettings(seed, mode, nextSpeed, aiApiEnabled, eliteBotCount);
+    }
+
+    public GameSettings withAiOpponents(boolean enabled, int count) {
+        return new GameSettings(seed, mode, speed, enabled, count);
     }
 
     public long getSeed() {
@@ -74,6 +91,9 @@ public final class GameSettings {
     public SimulationSpeed getSpeed() {
         return speed;
     }
+
+    public boolean isAiApiEnabled() { return aiApiEnabled; }
+    public int getEliteBotCount() { return eliteBotCount; }
 
     public static Path settingsFile() {
         return Path.of(System.getProperty("user.home"), DIR_NAME, FILE_NAME);
@@ -89,6 +109,10 @@ public final class GameSettings {
                 props.setProperty("mode", arg.substring("--mode=".length()).trim());
             } else if (arg.startsWith("--speed=")) {
                 props.setProperty("speed", arg.substring("--speed=".length()).trim());
+            } else if (arg.startsWith("--ai-api=")) {
+                props.setProperty("aiApiEnabled", arg.substring("--ai-api=".length()).trim());
+            } else if (arg.startsWith("--elite-bots=")) {
+                props.setProperty("eliteBotCount", arg.substring("--elite-bots=".length()).trim());
             }
         }
     }
