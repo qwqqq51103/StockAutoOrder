@@ -59,3 +59,57 @@
 ## Project Skills
 
 - `stock-main-action-domain`：`StockMainAction` 專案架構、撮合/帳務一致性、策略流程、Swing UI 與 Maven 驗證流程。
+## GDD 與長期玩法開發規範
+
+### Project Vision
+
+本專案以「持續市場中的市場參與者博弈」為核心。玩家透過觀察市場痕跡、推測其他角色意圖、管理資產與風險，逐步成為其他市場角色也必須研究的重要資金。
+
+這不是單純的技術指標猜漲跌遊戲，也不是只看最終資產排名的競賽。每一個系統都應優先回答：
+
+- 玩家能否從可見痕跡推理出其他角色正在做什麼？
+- 角色是否有足夠的個性、限制、記憶與失敗可能，讓市場產生可解讀但不固定的故事？
+- 玩家資金變大後，是否同時增加影響力、被觀察程度、滑價與執行難度？
+
+### Source of Truth
+
+- docs/gdd/：玩法與產品設計的正式來源。第一至第八章是由本階段從 doc/ 匯入的 GDD 章節，第九章是下一階段玩法實作企劃。
+- docs/architecture/：技術架構、領域邊界、遷移策略與已知差距。
+- StockMainAction/src/main/：目前已實作行為的事實來源。
+- StockMainAction/src/test/：目前可由測試證明的行為與不變量。
+- doc/：使用者提供的原始企劃輸入與保留副本，不直接取代 docs/gdd/ 的正式來源。
+- 當 GDD、架構文件與現有程式互相矛盾時，不可默默選一邊；必須在 docs/architecture/gaps.md 記錄差距、影響、暫行相容策略與預計遷移階段。
+
+### Core Gameplay Invariants
+
+- 正式市場中的成交價只能由 OrderBook 的實際撮合結果改變；事件、NPC、UI 或測試工具不得直接造出價格結果。
+- Career 模式不得讓玩家看見 NPC 的真實 Goal、Strategy、Belief、Memory、Portfolio 或尚未送出的 Order；Sandbox/Debug 才能顯示真值。
+- 玩家與 NPC 必須共用基本撮合、資金、持股、流動性、部分成交與滑價規則。
+- Goal 表示角色想達成的結果，Strategy 表示達成方式，OrderIntent 表示這一次要如何執行；三者不可在 UI 或模型中混成一個 BUY/SELL 開關。
+- NPC 只能依其可取得的市場觀察、公開新聞、角色記憶與有限情報行動，不得讀取全局真值或未來事件。
+- NPC 必須受現金、可用持股、凍結資產、風險、流動性與執行成本限制；NPC 可以判斷錯誤、虧損、退場或被其他角色影響。
+- Pump、Dump、Shakeout、Bull Trap、Panic 等應是多角色互動後的可觀察結果或故事標籤，不是保證發生的腳本價格結果。
+- 玩家成長來自資產、持倉、研究、歷史理解、交易風格與市場影響力，不以永久 RPG 屬性加成取代真實資金與市場反應。
+- Career 與 Sandbox 的資料、權限、UI 和驗證必須明確分離；Debug 真值不可透過一般資訊面板漏進 Career。
+
+### Development Rules
+
+- 讀取相關 GDD 章節、現況架構與 gaps 後，才可規劃跨模組玩法變更。
+- 先找出真正的呼叫鏈與狀態所有權，再決定修改點；不可只因為企劃描述與現況不同就直接改程式。
+- 優先用小型垂直切片驗證一個完整循環：觀察、形成假設、下單、撮合、觀察反應、修正判斷。
+- 保留現有 OrderBook、AccountLedger/UserAccount、TransactionJournal 的正確性；新領域物件應先用 Adapter 或快照接入，不進行一次性大重寫。
+- 重要市場、帳務、NPC、事件、跨日與 Career 行為要有可重現 seed、單元測試與整合測試；測試不得硬編成功價格或固定勝負。
+- 新增 Swing UI 時先讀 docs/gdd/08 與 docs/ui/UI-SPEC.md，確認 EDT、節流、分割窗格、最小尺寸與資訊優先級。
+- 任何新增或修改架構責任邊界，都要同步更新 docs/architecture/ 及對應 Gap，不把尚未完成的設計寫成既有功能。
+
+### Working Method
+
+較大的玩法或系統需求依序完成：
+
+1. 找出適用的 GDD 章節與不可違反的不變量。
+2. 閱讀目前實作、呼叫鏈、相關測試與設定。
+3. 列出受影響的 class、package、狀態所有權與可能回歸。
+4. 把目前事實、目標設計、Gap 與最小垂直切片分開書寫。
+5. 以最小可驗證增量實作，維持現有行為的相容性。
+6. 執行與風險相稱的測試、建置或靜態檢查。
+7. 若架構或玩法邊界發生變化，更新 current-state、target-architecture、migration-plan、domain-model 或 UI-SPEC。
