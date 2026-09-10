@@ -5,6 +5,7 @@ package StockMainAction.view;
 import StockMainAction.model.core.OrderBook;
 import StockMainAction.model.core.Transaction;
 import StockMainAction.model.StockMarketModel;
+import StockMainAction.model.strategy.CandlePatternAnalyzer;
 import StockMainAction.util.logging.LogViewerWindow;
 import StockMainAction.util.logging.MarketLogger;
 import StockMainAction.view.chart.ChartDataLimiter;
@@ -34,7 +35,6 @@ import StockMainAction.view.main.MarketOverviewPanel;
 import StockMainAction.view.main.OhlcInfoPresenter;
 import StockMainAction.view.main.PendingChartUpdateQueue;
 import StockMainAction.view.main.RetailStrategySettingsPanel;
-import StockMainAction.view.main.SettingsDialog;
 import StockMainAction.view.main.SettingsTabFactory;
 import StockMainAction.view.main.SlippageSettingsPanel;
 import StockMainAction.view.main.TechnicalIndicatorSeriesUpdater;
@@ -124,7 +124,6 @@ public class MainView extends JFrame {
             new PendingChartUpdateQueue<>(MAX_PENDING_CHART_EVENTS);
     private final PendingChartUpdateQueue<VolumeUpdate> pendingVolumeUpdates =
             new PendingChartUpdateQueue<>(MAX_PENDING_CHART_EVENTS);
-    private SettingsDialog settingsDialog;
     // [UI] 全域字級縮放
     private float globalFontSizePt = 13f;
 
@@ -281,6 +280,10 @@ public class MainView extends JFrame {
     // [CHART] 多週期均線容器（與 minuteToSeries 對應）
     private final Map<Integer, XYSeries> periodToSMA5 = new HashMap<>();
     private final Map<Integer, XYSeries> periodToSMA10 = new HashMap<>();
+    private final Map<Integer, XYSeries> periodToSMA20 = new HashMap<>();
+    private final Map<Integer, XYSeries> periodToSMA60 = new HashMap<>();
+    private final Map<Integer, XYSeries> periodToSMA120 = new HashMap<>();
+    private final Map<Integer, XYSeries> periodToSMA240 = new HashMap<>();
     private final Map<Integer, XYSeries> periodToEMA12 = new HashMap<>();
     // [CHART] Anchored VWAP
     private XYSeries avwapSeries = new XYSeries("AVWAP");
@@ -289,7 +292,11 @@ public class MainView extends JFrame {
     private long avwapAnchorMs = -1L;
     private double avwapCumPV = 0.0; private long avwapCount = 0L;
     // [UI] 指標開關
-    private boolean showSMA5 = true, showSMA10 = true, showEMA12 = true, showVWAP = true, showAVWAP = false;
+    private boolean showSMA5 = true, showSMA10 = true, showSMA20 = true, showSMA60 = true,
+            showSMA120 = true, showSMA240 = true, showEMA12 = true, showVWAP = true, showAVWAP = false;
+    private boolean showCandlePatterns = true;
+    private double candlePatternMinConfidence = .70;
+    private int candlePatternMarkerSize = 8;
     // [UI] TradingView 風格：OHLC 信息面板
     private JLabel ohlcInfoLabel;
     // [UI] 信號指示器面板
@@ -321,10 +328,16 @@ public class MainView extends JFrame {
     // K線疊加指標系列
     private XYSeries sma5Series;
     private XYSeries sma10Series;
+    private XYSeries sma20Series, sma60Series, sma120Series, sma240Series;
     private XYSeries ema12Series;
     // 疊加資料集與渲染器（常駐，僅切換可見性以減少閃爍）
     private XYSeriesCollection dsSMA5, dsSMA10, dsEMA12;
     private XYLineAndShapeRenderer rSMA5, rSMA10, rEMA12;
+    private XYSeriesCollection dsSMA20, dsSMA60, dsSMA120, dsSMA240;
+    private XYLineAndShapeRenderer rSMA20, rSMA60, rSMA120, rSMA240;
+    private XYSeries candlePatternBullSeries, candlePatternBearSeries;
+    private XYSeriesCollection dsCandlePatterns;
+    private XYLineAndShapeRenderer rCandlePatterns;
     // 自適應效能控制與指標點數上限
     private volatile long kOverlayLastRecomputeMs = 0L;
     private volatile int kOverlayMinIntervalMs = 120; // 50~300ms 動態調整
@@ -410,6 +423,7 @@ public class MainView extends JFrame {
     private javax.swing.table.DefaultTableModel retailInfoTableModel;
     // 散戶策略 UI（可選）：在「散戶資訊」分頁設定散戶邏輯模型
     private RetailStrategySettingsPanel retailStrategySettingsPanel;
+    private MainForceLimitsPanel mainForceSettingsPanel;
     private JPanel retailConfigTabPanel; // 大分頁：散戶策略
     // 市場參與者資訊表（主力/做市/噪音/散戶/個人）
     private JTable traderInfoTable;
@@ -455,8 +469,6 @@ public class MainView extends JFrame {
             marketStatsTimer.stop();
             marketStatsTimer = null;
         }
-        if (settingsDialog != null) settingsDialog.dispose();
-        settingsDialog = null;
         synchronized (pendingTapeEvents) { pendingTapeEvents.clear(); }
         synchronized (pendingInfoEvents) { pendingInfoEvents.clear(); }
         noisePending.clear();
@@ -565,6 +577,12 @@ public class MainView extends JFrame {
         // 新增：散戶策略分頁（獨立分頁，參數更詳細）
         retailConfigTabPanel = createRetailConfigPanel();
         registerMainTab("散戶策略", retailConfigTabPanel);
+        mainForceSettingsPanel = new MainForceLimitsPanel(snapshotMainForceLimitConfig(),
+                this::applyMainForceLimitConfig, this::notifyMainForcePresetLoaded);
+        registerMainTab("主力策略", mainForceSettingsPanel);
+        registerMainTab("市場事件", new StockMainAction.view.main.MarketEventSettingsPanel(
+                () -> model == null ? null : model.getMarketEvents()));
+        registerMainTab("參數設定", createSettingsPanel());
 
         // 新增：市場參與者分頁（包含主力/做市商/噪音/散戶/個人）
         JPanel traderPanel = createTraderInfoPanel();
@@ -572,7 +590,7 @@ public class MainView extends JFrame {
 
         // 新增：噪音統計分頁（移到大分頁）
         if (noiseStatsTabPanel != null) {
-            registerMainTab("噪音統計", noiseStatsTabPanel);
+            registerMainTab("噪音詳細／統計", noiseStatsTabPanel);
         }
 
         // 添加分頁面板到視窗
@@ -610,7 +628,7 @@ public class MainView extends JFrame {
         toolsMenu.add(openLogViewerItem);
 
         JMenuItem openSettingsItem = new JMenuItem("參數設定");
-        openSettingsItem.addActionListener(e -> openSettingsDialog());
+        openSettingsItem.addActionListener(e -> selectMainTab("參數設定"));
         toolsMenu.add(openSettingsItem);
 
         // （移除）視窗範圍與顯示控制
@@ -679,9 +697,10 @@ public class MainView extends JFrame {
 
     public void applyPlayerUiMode(String modeName, boolean sandboxToolsVisible, boolean advancedVisible) {
         Runnable task = () -> {
-            setMainTabVisible("散戶策略", advancedVisible || sandboxToolsVisible);
+            setMainTabVisible("散戶策略", true);
+            setMainTabVisible("主力策略", true);
             setMainTabVisible("市場參與者", advancedVisible || sandboxToolsVisible);
-            setMainTabVisible("噪音統計", sandboxToolsVisible);
+            setMainTabVisible("噪音詳細／統計", sandboxToolsVisible);
             if (openLogViewerItem != null) {
                 openLogViewerItem.setVisible(advancedVisible || sandboxToolsVisible);
             }
@@ -733,31 +752,17 @@ public class MainView extends JFrame {
         }
     }
 
-    private void openSettingsDialog() {
-        if (!SwingUtilities.isEventDispatchThread()) {
-            uiUpdates.submit("settings-dialog", this::openSettingsDialog);
-            return;
-        }
-        if (settingsDialog == null || !settingsDialog.isDisplayable()) {
-            JPanel root = new JPanel(new BorderLayout(8, 8));
-            root.setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
-            JTabbedPane tabs = new JTabbedPane(JTabbedPane.TOP);
-            tabs.addTab("主題", createSettingsTabTheme());
-            tabs.addTab("日誌", createSettingsTabLog());
-            tabs.addTab("效能", createSettingsTabPerf());
-            tabs.addTab("命令", createSettingsTabCommand());
-            tabs.addTab("字級", createSettingsTabFont());
-            tabs.addTab("K線跟隨", createSettingsTabKlineFollow());
-            tabs.addTab("指標設定", createSettingsTabIndicators());
-            tabs.addTab("事件模式", createSettingsTabEventMode());
-            tabs.addTab("滑價", createSettingsTabSlippage());
-            tabs.addTab("撤換間隔", createSettingsTabReplaceInterval());
-            tabs.addTab("主力限制", createSettingsTabMainForceLimits());
-            tabs.addTab("重置", createSettingsTabReset());
-            root.add(tabs, BorderLayout.CENTER);
-            settingsDialog = new SettingsDialog(this, root);
-        }
-        settingsDialog.showAndFocus();
+    private JPanel createSettingsPanel() {
+        JPanel root = new JPanel(new BorderLayout(8, 8));
+        root.setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
+        JTabbedPane tabs = new JTabbedPane(JTabbedPane.TOP);
+        tabs.addTab("主題", createSettingsTabTheme()); tabs.addTab("日誌", createSettingsTabLog());
+        tabs.addTab("效能", createSettingsTabPerf()); tabs.addTab("命令", createSettingsTabCommand());
+        tabs.addTab("字級", createSettingsTabFont()); tabs.addTab("K線跟隨", createSettingsTabKlineFollow());
+        tabs.addTab("指標設定", createSettingsTabIndicators()); tabs.addTab("事件模式", createSettingsTabEventMode());
+        tabs.addTab("滑價", createSettingsTabSlippage()); tabs.addTab("撤換間隔", createSettingsTabReplaceInterval());
+        tabs.addTab("重置", createSettingsTabReset());
+        root.add(tabs, BorderLayout.CENTER); return root;
     }
 
     // [UI] 建立頂部工具列
@@ -781,7 +786,7 @@ public class MainView extends JFrame {
             }
             @Override public void changeVisibleCandles(int candles) { applyToolbarVisibleCandles(candles); }
             @Override public void setKlineFollow(boolean followLatest) { applyToolbarKlineFollowMode(followLatest); }
-            @Override public void openIndicatorSettings() { openSettingsDialog(); }
+            @Override public void openIndicatorSettings() { selectMainTab("參數設定"); }
         });
     }
 
@@ -897,6 +902,13 @@ public class MainView extends JFrame {
         IndicatorSettingsPanel.Config config = new IndicatorSettingsPanel.Config();
         config.showSma5 = showSMA5;
         config.showSma10 = showSMA10;
+        config.showSma20 = showSMA20;
+        config.showSma60 = showSMA60;
+        config.showSma120 = showSMA120;
+        config.showSma240 = showSMA240;
+        config.showCandlePatterns = showCandlePatterns;
+        config.candlePatternMinConfidence = candlePatternMinConfidence;
+        config.candlePatternMarkerSize = candlePatternMarkerSize;
         config.showEma12 = showEMA12;
         config.showVwap = showVWAP;
         config.showAvwap = showAVWAP;
@@ -920,11 +932,18 @@ public class MainView extends JFrame {
         try {
             showSMA5 = config.showSma5;
             showSMA10 = config.showSma10;
+            showSMA20 = config.showSma20;
+            showSMA60 = config.showSma60;
+            showSMA120 = config.showSma120;
+            showSMA240 = config.showSma240;
+            showCandlePatterns = config.showCandlePatterns;
+            candlePatternMinConfidence = config.candlePatternMinConfidence;
+            candlePatternMarkerSize = config.candlePatternMarkerSize;
             showEMA12 = config.showEma12;
             showVWAP = config.showVwap;
             showAVWAP = config.showAvwap;
-            sma5Period = config.sma5Period;
-            sma10Period = config.sma10Period;
+            sma5Period = 5;
+            sma10Period = 10;
             ema12Period = config.ema12Period;
             smaLineWidth = config.smaLineWidth;
             emaLineWidth = config.emaLineWidth;
@@ -938,8 +957,13 @@ public class MainView extends JFrame {
             lockRangeToOhlc = config.lockRangeToOhlc;
             try { rSMA5.setSeriesStroke(0, new BasicStroke(smaLineWidth)); } catch (Exception ignore) { reportUiFailure(ignore); }
             try { rSMA10.setSeriesStroke(0, new BasicStroke(smaLineWidth)); } catch (Exception ignore) { reportUiFailure(ignore); }
+            try { rSMA20.setSeriesStroke(0, new BasicStroke(smaLineWidth)); } catch (Exception ignore) { reportUiFailure(ignore); }
+            try { rSMA60.setSeriesStroke(0, new BasicStroke(smaLineWidth)); } catch (Exception ignore) { reportUiFailure(ignore); }
+            try { rSMA120.setSeriesStroke(0, new BasicStroke(smaLineWidth)); } catch (Exception ignore) { reportUiFailure(ignore); }
+            try { rSMA240.setSeriesStroke(0, new BasicStroke(smaLineWidth)); } catch (Exception ignore) { reportUiFailure(ignore); }
             try { rEMA12.setSeriesStroke(0, new BasicStroke(emaLineWidth)); } catch (Exception ignore) { reportUiFailure(ignore); }
             applyIndicatorVisibility();
+            applyCandlePatternMarkerStyle();
             applyMarkerSettings();
             try { maybeApplyCandleRangeWindow(); } catch (Exception ignore) { reportUiFailure(ignore); }
             scheduleChartFlush();
@@ -1043,13 +1067,6 @@ public class MainView extends JFrame {
         }
     }
 
-    private JPanel createSettingsTabMainForceLimits() {
-        return new MainForceLimitsPanel(
-                snapshotMainForceLimitConfig(),
-                this::applyMainForceLimitConfig,
-                this::notifyMainForcePresetLoaded);
-    }
-
     private StockMainAction.model.MainForceStrategyWithOrderBook.MainForceLimitConfig snapshotMainForceLimitConfig() {
         try {
             if (model != null && model.getMainForce() != null) {
@@ -1092,6 +1109,10 @@ public class MainView extends JFrame {
         this.model = model;
         // 注入後同步散戶策略 UI（若分頁已建立）
         try { SwingUtilities.invokeLater(this::syncRetailConfigFromModel); } catch (Exception ignore) { reportUiFailure(ignore); }
+        try { SwingUtilities.invokeLater(() -> {
+            if (mainForceSettingsPanel != null && model != null && model.getMainForce() != null)
+                mainForceSettingsPanel.setConfig(model.getMainForce().getLimitConfig());
+        }); } catch (Exception ignore) { reportUiFailure(ignore); }
     }
     
     // [K線自動跟隨] 應用域窗口：只顯示最近N根K線
@@ -1222,6 +1243,10 @@ public class MainView extends JFrame {
             p.getRenderer(3).setSeriesVisible(0, showSMA5);
             p.getRenderer(4).setSeriesVisible(0, showSMA10);
             p.getRenderer(5).setSeriesVisible(0, showEMA12);
+            p.getRenderer(8).setSeriesVisible(0, showSMA20);
+            p.getRenderer(9).setSeriesVisible(0, showSMA60);
+            p.getRenderer(10).setSeriesVisible(0, showSMA120);
+            p.getRenderer(11).setSeriesVisible(0, showSMA240);
             p.getRenderer(1).setSeriesVisible(0, showVWAP);
             p.getRenderer(1).setSeriesVisible(1, showVWAP);
             p.getRenderer(1).setSeriesVisible(2, showVWAP);
@@ -1623,134 +1648,15 @@ public class MainView extends JFrame {
         noiseTop.setOpaque(false);
         noiseTop.add(noisePanel, BorderLayout.NORTH);
 
-        JPanel cfgPanel = new JPanel(new GridLayout(0, 4, 8, 6));
-        cfgPanel.setBorder(BorderFactory.createTitledBorder("Noise trader 自適應參數（模型設定）"));
-
-        JCheckBox cbEnable = new JCheckBox("啟用自適應", true);
-        JSpinner spSampleMin = new JSpinner(new SpinnerNumberModel(30, 0, 5000, 10));
-        JSpinner spFollowHi = new JSpinner(new SpinnerNumberModel(0.55, 0.0, 1.0, 0.01));
-        JSpinner spFollowLo = new JSpinner(new SpinnerNumberModel(0.45, 0.0, 1.0, 0.01));
-        JSpinner spBiasW = new JSpinner(new SpinnerNumberModel(0.35, 0.0, 1.0, 0.01));
-        JSpinner spChase = new JSpinner(new SpinnerNumberModel(3, 0, 10, 1));
-        JSpinner spMktMin = new JSpinner(new SpinnerNumberModel(0.05, 0.0, 1.0, 0.01));
-        JSpinner spMktMax = new JSpinner(new SpinnerNumberModel(0.85, 0.0, 1.0, 0.01));
-        JSpinner spCancelBase = new JSpinner(new SpinnerNumberModel(0.15, 0.0, 1.0, 0.01));
-        JSpinner spCancelSlope = new JSpinner(new SpinnerNumberModel(1.0, 0.0, 5.0, 0.05));
-        JSpinner spRepBase = new JSpinner(new SpinnerNumberModel(0.004, 0.0, 0.1, 0.001));
-        JSpinner spRepSlope = new JSpinner(new SpinnerNumberModel(0.01, 0.0, 0.2, 0.001));
-
-        cfgPanel.add(cbEnable); cfgPanel.add(new JLabel("樣本門檻"));
-        cfgPanel.add(spSampleMin); cfgPanel.add(new JLabel("（<門檻不啟用）"));
-
-        cfgPanel.add(new JLabel("順勢門檻Hi")); cfgPanel.add(spFollowHi);
-        cfgPanel.add(new JLabel("逆勢門檻Lo")); cfgPanel.add(spFollowLo);
-
-        cfgPanel.add(new JLabel("偏向權重")); cfgPanel.add(spBiasW);
-        cfgPanel.add(new JLabel("最大追價tick")); cfgPanel.add(spChase);
-
-        cfgPanel.add(new JLabel("市價比例min")); cfgPanel.add(spMktMin);
-        cfgPanel.add(new JLabel("市價比例max")); cfgPanel.add(spMktMax);
-
-        cfgPanel.add(new JLabel("撤單機率base")); cfgPanel.add(spCancelBase);
-        cfgPanel.add(new JLabel("撤單斜率")); cfgPanel.add(spCancelSlope);
-
-        cfgPanel.add(new JLabel("撤單閾值base")); cfgPanel.add(spRepBase);
-        cfgPanel.add(new JLabel("撤單閾值斜率")); cfgPanel.add(spRepSlope);
-
-        JPanel cfgBtns = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
-        JButton btnApply = new JButton("套用");
-        JButton btnReset = new JButton("重置預設");
-        cfgBtns.add(btnReset);
-        cfgBtns.add(btnApply);
-
-        // 初始值：若 model 已存在則讀取；否則維持 UI 預設
-        try {
-            if (model != null) {
-                StockMainAction.model.StockMarketModel.NoiseAdaptiveConfig c = model.getNoiseAdaptiveConfig();
-                if (c != null) {
-                    cbEnable.setSelected(c.enabled);
-                    spSampleMin.setValue(c.sampleMin);
-                    spFollowHi.setValue(c.followHi);
-                    spFollowLo.setValue(c.followLo);
-                    spBiasW.setValue(c.biasWeight);
-                    spChase.setValue(c.maxChaseTicks);
-                    spMktMin.setValue(c.marketProbMin);
-                    spMktMax.setValue(c.marketProbMax);
-                    spCancelBase.setValue(c.cancelProbBase);
-                    spCancelSlope.setValue(c.cancelProbSlope);
-                    spRepBase.setValue(c.replaceThBase);
-                    spRepSlope.setValue(c.replaceThSlope);
-                }
-            }
-        } catch (Exception ignore) { reportUiFailure(ignore); }
-
-        btnApply.addActionListener(e -> {
-            try {
-                if (model == null) { appendToInfoArea("模型尚未初始化，無法套用 Noise trader 設定", InfoType.WARNING); return; }
-                boolean en = cbEnable.isSelected();
-                int sampleMin = (Integer) spSampleMin.getValue();
-                double hi = ((Double) spFollowHi.getValue());
-                double lo = ((Double) spFollowLo.getValue());
-                double bw = ((Double) spBiasW.getValue());
-                int chase = (Integer) spChase.getValue();
-                double mpMin = ((Double) spMktMin.getValue());
-                double mpMax = ((Double) spMktMax.getValue());
-                double cBase = ((Double) spCancelBase.getValue());
-                double cSlope = ((Double) spCancelSlope.getValue());
-                double rBase = ((Double) spRepBase.getValue());
-                double rSlope = ((Double) spRepSlope.getValue());
-
-                StockMainAction.model.StockMarketModel.NoiseAdaptiveConfig cfg =
-                    new StockMainAction.model.StockMarketModel.NoiseAdaptiveConfig(
-                        en, sampleMin, hi, lo, bw, chase, mpMin, mpMax, cBase, cSlope, rBase, rSlope
-                    );
-                model.setNoiseAdaptiveConfig(cfg);
-                appendToInfoArea("已套用 Noise trader 自適應參數", InfoType.SYSTEM);
-            } catch (Exception ex) {
-                appendToInfoArea("套用 Noise trader 設定失敗: " + ex.getMessage(), InfoType.ERROR);
-            }
-        });
-
-        btnReset.addActionListener(e -> {
-            try {
-                StockMainAction.model.StockMarketModel.NoiseAdaptiveConfig d =
-                    StockMainAction.model.StockMarketModel.NoiseAdaptiveConfig.defaults();
-                cbEnable.setSelected(d.enabled);
-                spSampleMin.setValue(d.sampleMin);
-                spFollowHi.setValue(d.followHi);
-                spFollowLo.setValue(d.followLo);
-                spBiasW.setValue(d.biasWeight);
-                spChase.setValue(d.maxChaseTicks);
-                spMktMin.setValue(d.marketProbMin);
-                spMktMax.setValue(d.marketProbMax);
-                spCancelBase.setValue(d.cancelProbBase);
-                spCancelSlope.setValue(d.cancelProbSlope);
-                spRepBase.setValue(d.replaceThBase);
-                spRepSlope.setValue(d.replaceThSlope);
-                if (model != null) model.setNoiseAdaptiveConfig(d);
-                appendToInfoArea("已重置 Noise trader 自適應參數為預設", InfoType.SYSTEM);
-            } catch (Exception ignore) { reportUiFailure(ignore); }
-        });
-
-        JPanel cfgWrap = new JPanel(new BorderLayout(0, 6));
-        cfgWrap.setOpaque(false);
-        cfgWrap.add(cfgPanel, BorderLayout.CENTER);
-        cfgWrap.add(cfgBtns, BorderLayout.SOUTH);
-        noiseTop.add(cfgWrap, BorderLayout.CENTER);
+        JPanel details = new StockMainAction.view.main.NoiseTradingSettingsPanel(
+                () -> model == null ? StockMainAction.model.NoiseTradingConfig.defaults()
+                        : model.getNoiseTradingConfig(),
+                value -> {
+                    if (model == null) throw new IllegalArgumentException("模型尚未初始化");
+                    model.setNoiseTradingConfig(value);
+                });
         noiseTab.add(noiseTop, BorderLayout.NORTH);
-        JTextArea noiseHelp = new JTextArea(
-            "說明：\n" +
-            "- 噪音(A)：事件按方向分為做多/做空（大單/失衡/多空信號）。\n" +
-            "- 噪音(B)：以事件發生那根K線的 close 為基準，觀察 +10 根K線後 close 是否朝該方向推進。\n" +
-            "  做多：futureClose > baseClose；做空：futureClose < baseClose。\n" +
-            "\n提示：切換到「自動跟隨最近N根」時，圖會更乾淨，也更適合觀察事件效果。"
-        );
-        noiseHelp.setEditable(false);
-        noiseHelp.setLineWrap(true);
-        noiseHelp.setWrapStyleWord(true);
-        noiseHelp.setBackground(new Color(250, 250, 250));
-        noiseHelp.setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
-        noiseTab.add(new JScrollPane(noiseHelp), BorderLayout.CENTER);
+        noiseTab.add(details, BorderLayout.CENTER);
 
         // 分頁容器（小分頁）：市場信息 / 內外盤 / Tape
         // 噪音統計改到「大分頁」：tabbedPane
@@ -1775,14 +1681,12 @@ public class MainView extends JFrame {
         try {
             orderBookView.setInOutListener((inVol, outVol, inPct) -> {
                 if (inOutPanel != null) inOutPanel.setData(inVol, outVol, inPct);
-                lastInPctFromOB = inPct; lastInVolFromOB = inVol; lastOutVolFromOB = outVol;
+                lastInPctFromOB = inVol + outVol == 0 ? -1 : inPct;
+                lastInVolFromOB = inVol; lastOutVolFromOB = outVol;
             });
             orderBookView.setParamListener((window, consecutive, threshold, mode, effTh) -> {
                 inOutSignalDetector.configure(window, consecutive, effTh);
                 if (inOutPanel != null) inOutPanel.setParams(window, consecutive, threshold, mode, effTh);
-            });
-            orderBookView.setTapeListener((buyerInitiated, price, volume, bestBid, bestAsk) -> {
-                pushTapeTrade(buyerInitiated, price, volume, bestBid, bestAsk);
             });
         } catch (Exception ignore) { reportUiFailure(ignore); }
 
@@ -2676,10 +2580,7 @@ public class MainView extends JFrame {
         // 建立多週期 K 線系列與集合（秒級 + 分級）
         for (int s : klineSeconds) {
             OHLCSeries srs = new OHLCSeries("K線(" + s + "秒)");
-            // 根據週期設置不同的最大保留數量
-            // 1秒: 300根(5分鐘) | 10秒: 180根(30分鐘) | 30秒: 120根(1小時) | 60秒: 60根(1小時)
-            int maxItems = (s == 1) ? 300 : (s == 10) ? 180 : (s == 30) ? 120 : 60;
-            try { srs.setMaximumItemCount(maxItems); } catch (Exception ignore) { reportUiFailure(ignore); }
+            try { srs.setMaximumItemCount(maxKlineBars); } catch (Exception ignore) { reportUiFailure(ignore); }
             minuteToSeries.put(-s, srs); // 以負值 key 表示秒
             OHLCSeriesCollection c = new OHLCSeriesCollection();
             c.addSeries(srs);
@@ -2687,7 +2588,7 @@ public class MainView extends JFrame {
         }
         for (int m : klineMinutes) {
             OHLCSeries s = new OHLCSeries("K線(" + m + "分)");
-            try { s.setMaximumItemCount(30); } catch (Exception ignore) { reportUiFailure(ignore); }
+            try { s.setMaximumItemCount(maxKlineBars); } catch (Exception ignore) { reportUiFailure(ignore); }
             minuteToSeries.put(m, s);
             OHLCSeriesCollection c = new OHLCSeriesCollection();
             c.addSeries(s);
@@ -2744,6 +2645,12 @@ public class MainView extends JFrame {
         // 準備其他疊加系列容器（先建立空系列，按勾選顯示/隱藏）
         sma5Series = new XYSeries("SMA5");
         sma10Series = new XYSeries("SMA10");
+        sma20Series = new XYSeries("SMA20");
+        sma60Series = new XYSeries("SMA60");
+        sma120Series = new XYSeries("SMA120");
+        sma240Series = new XYSeries("SMA240");
+        candlePatternBullSeries = new XYSeries("多方K棒型態");
+        candlePatternBearSeries = new XYSeries("空方K棒型態");
         ema12Series = new XYSeries("EMA12");
         // [CHART] VWAP 與帶
         vwapSeries = new XYSeries("VWAP"); vwapSeries.setMaximumItemCount(2000);
@@ -2753,11 +2660,19 @@ public class MainView extends JFrame {
         // 預先建立常駐 datasets/renderers，之後僅切換可見性，避免重附加造成閃爍
         dsSMA5 = new XYSeriesCollection(); dsSMA5.addSeries(sma5Series);
         dsSMA10 = new XYSeriesCollection(); dsSMA10.addSeries(sma10Series);
+        dsSMA20 = new XYSeriesCollection(); dsSMA20.addSeries(sma20Series);
+        dsSMA60 = new XYSeriesCollection(); dsSMA60.addSeries(sma60Series);
+        dsSMA120 = new XYSeriesCollection(); dsSMA120.addSeries(sma120Series);
+        dsSMA240 = new XYSeriesCollection(); dsSMA240.addSeries(sma240Series);
         dsEMA12 = new XYSeriesCollection(); dsEMA12.addSeries(ema12Series);
         dsVWAP = new XYSeriesCollection(); dsVWAP.addSeries(vwapSeries); dsVWAP.addSeries(vwapUpperSeries); dsVWAP.addSeries(vwapLowerSeries);
 
         rSMA5 = new XYLineAndShapeRenderer(true, false); rSMA5.setSeriesPaint(0, new Color(255, 165, 0)); rSMA5.setDefaultSeriesVisibleInLegend(false);
         rSMA10 = new XYLineAndShapeRenderer(true, false); rSMA10.setSeriesPaint(0, new Color(0, 128, 255)); rSMA10.setDefaultSeriesVisibleInLegend(false);
+        rSMA20 = maRenderer(new Color(156, 39, 176));
+        rSMA60 = maRenderer(new Color(76, 175, 80));
+        rSMA120 = maRenderer(new Color(121, 85, 72));
+        rSMA240 = maRenderer(new Color(96, 125, 139));
         rEMA12 = new XYLineAndShapeRenderer(true, false); rEMA12.setSeriesPaint(0, new Color(0, 180, 180)); rEMA12.setDefaultSeriesVisibleInLegend(false);
         rVWAP = new XYLineAndShapeRenderer(true, false);
         rVWAP.setSeriesPaint(0, new Color(33,150,243));
@@ -2845,6 +2760,15 @@ public class MainView extends JFrame {
         candlePlot.setRenderer(4, rSMA10);
         candlePlot.setDataset(5, dsEMA12);
         candlePlot.setRenderer(5, rEMA12);
+        candlePlot.setDataset(8, dsSMA20); candlePlot.setRenderer(8, rSMA20);
+        candlePlot.setDataset(9, dsSMA60); candlePlot.setRenderer(9, rSMA60);
+        candlePlot.setDataset(10, dsSMA120); candlePlot.setRenderer(10, rSMA120);
+        candlePlot.setDataset(11, dsSMA240); candlePlot.setRenderer(11, rSMA240);
+        dsCandlePatterns = new XYSeriesCollection();
+        dsCandlePatterns.addSeries(candlePatternBullSeries); dsCandlePatterns.addSeries(candlePatternBearSeries);
+        rCandlePatterns = new XYLineAndShapeRenderer(false, true);
+        applyCandlePatternMarkerStyle();
+        candlePlot.setDataset(12, dsCandlePatterns); candlePlot.setRenderer(12, rCandlePatterns);
         // [CHART] 在 dataset 6 加入大單標記（紅漲綠跌）
         dsBig = new XYSeriesCollection(); dsBig.addSeries(bigBuySeries); dsBig.addSeries(bigSellSeries);
         rBig = new XYLineAndShapeRenderer(false, true);
@@ -3145,6 +3069,10 @@ public class MainView extends JFrame {
             // 於每張分圖加入簡版均線（SMA5/SMA10/EMA12），各自 dataset 層
             XYSeries s5 = periodToSMA5.computeIfAbsent(minutes, k -> new XYSeries("SMA5"));
             XYSeries s10 = periodToSMA10.computeIfAbsent(minutes, k -> new XYSeries("SMA10"));
+            XYSeries s20 = periodToSMA20.computeIfAbsent(minutes, k -> new XYSeries("SMA20"));
+            XYSeries s60 = periodToSMA60.computeIfAbsent(minutes, k -> new XYSeries("SMA60"));
+            XYSeries s120 = periodToSMA120.computeIfAbsent(minutes, k -> new XYSeries("SMA120"));
+            XYSeries s240 = periodToSMA240.computeIfAbsent(minutes, k -> new XYSeries("SMA240"));
             XYSeries e12 = periodToEMA12.computeIfAbsent(minutes, k -> new XYSeries("EMA12"));
             XYSeriesCollection d5 = new XYSeriesCollection(); d5.addSeries(s5);
             XYSeriesCollection d10 = new XYSeriesCollection(); d10.addSeries(s10);
@@ -3155,6 +3083,13 @@ public class MainView extends JFrame {
             p.setDataset(1, d5); p.setRenderer(1, rr5);
             p.setDataset(2, d10); p.setRenderer(2, rr10);
             p.setDataset(3, d12); p.setRenderer(3, rr12);
+            XYSeries[] extra = {s20, s60, s120, s240};
+            Color[] colors = {new Color(156,39,176), new Color(76,175,80), new Color(121,85,72), new Color(96,125,139)};
+            for (int i = 0; i < extra.length; i++) {
+                XYSeriesCollection dataset = new XYSeriesCollection(extra[i]);
+                XYLineAndShapeRenderer renderer = maRenderer(colors[i]);
+                p.setDataset(4 + i, dataset); p.setRenderer(4 + i, renderer);
+            }
             return cc;
         } catch (Exception e){
             return ChartFactory.createCandlestickChart("K","時間","價格", new OHLCSeriesCollection(), false);
@@ -3349,6 +3284,13 @@ public class MainView extends JFrame {
         uiUpdates.submit("price-chart", this::flushPriceChartUpdates);
     }
 
+    private static XYLineAndShapeRenderer maRenderer(Color color) {
+        XYLineAndShapeRenderer renderer = new XYLineAndShapeRenderer(true, false);
+        renderer.setSeriesPaint(0, color);
+        renderer.setDefaultSeriesVisibleInLegend(false);
+        return renderer;
+    }
+
     private void enqueuePriceUpdate(PriceUpdate update) {
         pendingPriceUpdates.enqueue(update, () -> flushOnEdtAndWait(this::flushPriceChartUpdates));
     }
@@ -3387,9 +3329,8 @@ public class MainView extends JFrame {
                     reportUiFailure(ignore);
                 }
 
-                // [CHART] 另外更新多週期資料（30秒、60秒、10分、30分）
-                int[] extraKeys = new int[]{-30, -60, 10, 30};
-                for (int key : extraKeys) {
+                // 所有週期都持續聚合，否則切換後長均線會缺資料。
+                for (int key : minuteToSeries.keySet()) {
                     if (key == currentKlineMinutes) continue;
                     try { updateOhlcForKey(price, now, key); } catch (Exception ignore) { reportUiFailure(ignore); }
                 }
@@ -3672,6 +3613,8 @@ public class MainView extends JFrame {
                 // SMA 回填（以 prevIdx 結尾）
                 updateOrAddXY(sma5Series, prevX, computeSMAAt(s, sma5Period, prevIdx));
                 updateOrAddXY(sma10Series, prevX, computeSMAAt(s, sma10Period, prevIdx));
+                updateLongMovingAverages(s, prevIdx, prevX);
+                updateClosedCandlePatternMarker(s, prevIdx, prevX, prevClose);
 
                 // EMA 回填：用「前前根」EMA + prevClose 重算 prevEMA，再更新上一根點
                 double emaPrevPrev = Double.NaN;
@@ -3695,6 +3638,7 @@ public class MainView extends JFrame {
                     if (s5 != null) updateOrAddXY(s5, prevX, computeSMAAt(s, sma5Period, prevIdx));
                     if (s10 != null) updateOrAddXY(s10, prevX, computeSMAAt(s, sma10Period, prevIdx));
                     if (e12 != null) updateOrAddXY(e12, prevX, prevEma);
+                    updatePeriodLongMovingAverages(s, prevIdx, prevX);
                 } catch (Exception ignore) { reportUiFailure(ignore); }
 
                 // 設定當前K線要使用的「前一根EMA」
@@ -3714,6 +3658,7 @@ public class MainView extends JFrame {
                 // SMA（以 lastIdx 結尾）
                 updateOrAddXY(sma5Series, xMs, computeSMAAt(s, sma5Period, lastIdx));
                 updateOrAddXY(sma10Series, xMs, computeSMAAt(s, sma10Period, lastIdx));
+                updateLongMovingAverages(s, lastIdx, xMs);
 
                 // EMA（以「前一根EMA」+ 當前 close 計算，對同一根K線可反覆更新）
                 double ema = ChartOverlayController.ema(close, ema12PrevForCurrent, ema12Period);
@@ -3727,10 +3672,15 @@ public class MainView extends JFrame {
                     if (s5 != null) updateOrAddXY(s5, xMs, computeSMAAt(s, sma5Period, lastIdx));
                     if (s10 != null) updateOrAddXY(s10, xMs, computeSMAAt(s, sma10Period, lastIdx));
                     if (e12 != null) updateOrAddXY(e12, xMs, ema);
+                    updatePeriodLongMovingAverages(s, lastIdx, xMs);
                 } catch (Exception ignore) { reportUiFailure(ignore); }
 
                 keepSeriesWithinLimit(sma5Series, indicatorMaxPoints);
                 keepSeriesWithinLimit(sma10Series, indicatorMaxPoints);
+                keepSeriesWithinLimit(sma20Series, indicatorMaxPoints);
+                keepSeriesWithinLimit(sma60Series, indicatorMaxPoints);
+                keepSeriesWithinLimit(sma120Series, indicatorMaxPoints);
+                keepSeriesWithinLimit(sma240Series, indicatorMaxPoints);
                 keepSeriesWithinLimit(ema12Series, indicatorMaxPoints);
                 kOverlayLastRecomputeMs = nowMs;
             }
@@ -3764,6 +3714,52 @@ public class MainView extends JFrame {
                 applyLargeDataRendererMode();
             }
         } catch (Exception ignore) { reportUiFailure(ignore); }
+    }
+
+    private void updateLongMovingAverages(OHLCSeries series, int index, long xMs) {
+        updateOrAddXY(sma20Series, xMs, computeSMAAt(series, 20, index));
+        updateOrAddXY(sma60Series, xMs, computeSMAAt(series, 60, index));
+        updateOrAddXY(sma120Series, xMs, computeSMAAt(series, 120, index));
+        updateOrAddXY(sma240Series, xMs, computeSMAAt(series, 240, index));
+    }
+
+    private void updatePeriodLongMovingAverages(OHLCSeries series, int index, long xMs) {
+        updatePeriodMa(periodToSMA20, series, 20, index, xMs);
+        updatePeriodMa(periodToSMA60, series, 60, index, xMs);
+        updatePeriodMa(periodToSMA120, series, 120, index, xMs);
+        updatePeriodMa(periodToSMA240, series, 240, index, xMs);
+    }
+
+    private void updatePeriodMa(Map<Integer, XYSeries> map, OHLCSeries series, int period, int index, long xMs) {
+        XYSeries target = map.get(currentKlineMinutes);
+        if (target != null) updateOrAddXY(target, xMs, computeSMAAt(series, period, index));
+    }
+
+    private void updateClosedCandlePatternMarker(OHLCSeries series, int closedIndex, long xMs, double close) {
+        int start = Math.max(0, closedIndex - 5);
+        java.util.List<CandlePatternAnalyzer.Candle> candles = new java.util.ArrayList<>();
+        for (int i = start; i <= closedIndex; i++) {
+            OHLCItem item = (OHLCItem) series.getDataItem(i);
+            candles.add(new CandlePatternAnalyzer.Candle(item.getOpenValue(), item.getHighValue(),
+                    item.getLowValue(), item.getCloseValue(), 0));
+        }
+        CandlePatternAnalyzer.Signal signal = CandlePatternAnalyzer.analyze(candles);
+        if (signal.actionable(candlePatternMinConfidence)) {
+            XYSeries target = signal.score() > 0 ? candlePatternBullSeries : candlePatternBearSeries;
+            updateOrAddXY(target, xMs, close);
+            keepSeriesWithinLimit(target, indicatorMaxPoints);
+        }
+    }
+
+    private void applyCandlePatternMarkerStyle() {
+        if (rCandlePatterns == null) return;
+        int s = Math.max(4, Math.min(18, candlePatternMarkerSize));
+        java.awt.Shape diamond = new java.awt.Polygon(
+                new int[]{0, s / 2, 0, -s / 2}, new int[]{-s / 2, 0, s / 2, 0}, 4);
+        rCandlePatterns.setSeriesShape(0, diamond); rCandlePatterns.setSeriesShape(1, diamond);
+        rCandlePatterns.setSeriesPaint(0, new Color(239, 83, 80));
+        rCandlePatterns.setSeriesPaint(1, new Color(38, 166, 154));
+        rCandlePatterns.setSeriesVisible(0, showCandlePatterns); rCandlePatterns.setSeriesVisible(1, showCandlePatterns);
     }
 
     // [Y-AXIS] 節流更新Y軸（依K線可見範圍），避免指標極值拉爆導致K線被壓扁
@@ -4165,6 +4161,8 @@ public class MainView extends JFrame {
     private void toggleOverlayNotify(boolean on) {
         try {
             sma5Series.setNotify(on); sma10Series.setNotify(on);
+            sma20Series.setNotify(on); sma60Series.setNotify(on);
+            sma120Series.setNotify(on); sma240Series.setNotify(on);
             ema12Series.setNotify(on);
             macdLineSeries.setNotify(on); macdSignalSeries.setNotify(on);
             if (macdHistogramSeries != null) macdHistogramSeries.setNotify(on);
@@ -4384,6 +4382,10 @@ public class MainView extends JFrame {
     }
 
     // 對外公開：控制器可直接推送逐筆到 Tape
+    public void recordInOutTransaction(Transaction transaction) {
+        if (!disposed && orderBookView != null) orderBookView.recordTransaction(transaction);
+    }
+
     public void pushTapeTrade(boolean buyerInitiated, double price, int volume, double bestBid, double bestAsk){
         synchronized (pendingTapeEvents) {
             if (disposed) return;
@@ -5557,7 +5559,7 @@ class InOutAnalyticsPanel extends JPanel {
         desc.setBorder(new EmptyBorder(6,4,0,4));
         desc.setFont(new Font("Microsoft JhengHei", Font.PLAIN, 12));
         desc.setText("<html>"
-                + "<b>解釋：</b> 內盤=成交價≤買一或賣方主動；外盤=成交價≥賣一或買方主動。"
+                + "<b>解釋：</b> 內盤＝賣方主動成交量；外盤＝買方主動成交量。依最近 N 筆成交量加權，不含五檔掛單。"
                 + " 建議：連續外盤比＞65%且價格創短線新高→偏多；內盤比＞65%且價格創新低→偏空。"
                 + " 事件模式（新聞/財報）建議將門檻上調5%/10%。"
                 + "</html>");
@@ -5567,14 +5569,19 @@ class InOutAnalyticsPanel extends JPanel {
     // 外部可呼叫：更新內外盤數據
     public void setData(long inVol, long outVol, int inPct) {
         ratioBar.setData(inVol, outVol);
-        spark.pushRatio(inPct);
-        delta.pushDelta((int) (outVol - inVol));
-        int outPct = 100 - Math.max(0, Math.min(100, inPct));
+        if (inVol + outVol > 0) spark.pushRatio(inPct);
+        delta.pushDelta((int) Math.max(Integer.MIN_VALUE, Math.min(Integer.MAX_VALUE, outVol - inVol)));
+        int outPct = inVol + outVol == 0 ? 0 : 100 - Math.max(0, Math.min(100, inPct));
         desc.setText(String.format("<html>"
-                + "<b>解釋：</b> 內盤=成交價≤買一或賣方主動；外盤=成交價≥賣一或買方主動。"
+                + "<b>解釋：</b> 內盤＝賣方主動成交量；外盤＝買方主動成交量。依最近 N 筆成交量加權，不含五檔掛單。"
                 + " <b>目前：</b> 內盤 <span style='color:#2E7D32'>%,d</span> ( %d%% )，外盤 <span style='color:#C62828'>%,d</span> ( %d%% )。"
                 + " 建議：連續外盤比＞65%% 並且價格創短線新高⇒偏多；連續內盤比＞65%% 並且價格創短線新低⇒偏空。"
                 + "</html>", inVol, inPct, outVol, outPct));
+        if (inVol + outVol == 0) {
+            lastInPct = -1;
+            repaint();
+            return;
+        }
         // 簡單 SMA/EMA 顯示與穿越偵測
         double sma = spark.computeSMA(20);
         double ema = spark.computeEMA(20);
@@ -5594,9 +5601,9 @@ class InOutAnalyticsPanel extends JPanel {
     public void setParams(int window, int consecutive, int threshold, String mode, int effTh){
         curWindow = window; curConsecutive = consecutive; curThreshold = threshold; curMode = mode; curEff = effTh;
         desc.setText(String.format("<html>"
-                + "<b>解釋：</b> 內盤=成交價≤買一或賣方主動；外盤=成交價≥賣一或買方主動。"
+                + "<b>解釋：</b> 內盤＝賣方主動成交量；外盤＝買方主動成交量。不含五檔掛單。"
                 + " 建議：連續外盤比＞%d%%且價格創短線新高→偏多；內盤比＞%d%%且價格創新低→偏空。"
-                + " 事件模式：%s（門檻生效=%d%%），連續窗=%d，觀察窗口=%d。"
+                + " 事件模式：%s（門檻生效=%d%%），連續窗=%d，最近成交=%d 筆。"
                 + "</html>", curEff, curEff, curMode, curEff, curConsecutive, curWindow));
     }
     private void addSignal(String s){
@@ -5619,10 +5626,14 @@ class InOutAnalyticsPanel extends JPanel {
             int w = getWidth(), h = getHeight(); int pad = 6; int barH = h - pad * 2; int x = pad, y = pad;
             g2.setColor(new Color(245,245,245)); g2.fillRoundRect(x, y, w - pad * 2, barH, 10, 10);
             g2.setColor(border); g2.drawRoundRect(x, y, w - pad * 2, barH, 10, 10);
+            if (inVol + outVol == 0) {
+                g2.setColor(Color.GRAY); g2.drawString("尚無成交", x + 8, y + barH - 6);
+                g2.dispose(); return;
+            }
             long total = Math.max(1, inVol + outVol); int inW = (int) Math.round((w - pad * 2) * (inVol / (double) total));
             g2.setColor(green); g2.fillRoundRect(x, y, Math.max(0, inW), barH, 10, 10);
             g2.setColor(red); g2.fillRoundRect(x + inW, y, Math.max(0, (w - pad * 2) - inW), barH, 10, 10);
-            int inPct = (int) Math.round(inVol * 100.0 / total); int outPct = 100 - inPct;
+            int inPct = (int) Math.round(inVol * 100.0 / total); int outPct = inVol + outVol == 0 ? 0 : 100 - inPct;
             g2.setColor(Color.WHITE); g2.setFont(getFont().deriveFont(Font.BOLD, 12f));
             g2.drawString("內 " + inPct + "%", x + 8, y + barH - 6);
             String rs = "外 " + outPct + "%"; int sw = g2.getFontMetrics().stringWidth(rs);
@@ -5641,11 +5652,11 @@ class InOutAnalyticsPanel extends JPanel {
         @Override protected void paintComponent(Graphics g){ super.paintComponent(g); Graphics2D g2=(Graphics2D)g.create(); int w=getWidth(),h=getHeight(); g2.setColor(new Color(250,250,250)); g2.fillRect(0,0,w,h); g2.setColor(new Color(220,220,220)); g2.drawRect(0,0,w-1,h-1); if(hist.isEmpty()){g2.dispose();return;} int i=0,px=0,py=h-(hist.peekFirst()*h/100); for(Integer v:hist){ int x=i*(w-1)/Math.max(1,window-1); int y=h-(v*h/100); if(i>0){ g2.setColor(new Color(33,150,243)); g2.drawLine(px,py,x,y);} px=x; py=y; i++; } g2.dispose(); }
     }
 
-    // 累積 Delta（外-內）
+    // 成交窗口量差（外-內）；每次傳入的是快照而非新增成交量。
     private static class DeltaPanel extends JPanel {
         private final java.util.Deque<Integer> pts = new java.util.ArrayDeque<>();
-        private int window = 120; private int cum = 0;
-        public void pushDelta(int d){ cum += d; pts.addLast(cum); while(pts.size()>window) pts.removeFirst(); repaint(); }
+        private int window = 120;
+        public void pushDelta(int d){ pts.addLast(d); while(pts.size()>window) pts.removeFirst(); repaint(); }
         @Override protected void paintComponent(Graphics g){ super.paintComponent(g); Graphics2D g2=(Graphics2D)g.create(); int w=getWidth(),h=getHeight(); g2.setColor(new Color(250,250,250)); g2.fillRect(0,0,w,h); g2.setColor(new Color(220,220,220)); g2.drawRect(0,0,w-1,h-1); if(pts.isEmpty()){g2.dispose();return;} int min=Integer.MAX_VALUE,max=Integer.MIN_VALUE; for(Integer v:pts){min=Math.min(min,v);max=Math.max(max,v);} if(min==max){min--;max++;} int i=0,px=0,py=h-(pts.peekFirst()-min)*(h-1)/(max-min); for(Integer v:pts){ int x=i*(w-1)/Math.max(1,window-1); int y=h-(v-min)*(h-1)/(max-min); g2.setColor(v>=0? new Color(67,160,71): new Color(198,40,40)); if(i>0) g2.drawLine(px,py,x,y); px=x; py=y; i++; } g2.dispose(); }
     }
 }

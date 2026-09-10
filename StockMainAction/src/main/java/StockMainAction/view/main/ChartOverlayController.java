@@ -17,6 +17,7 @@ public final class ChartOverlayController {
         }
         int end = Math.min(series.getItemCount() - 1, Math.max(0, indexInclusive));
         int safePeriod = Math.max(1, period);
+        if (end + 1 < safePeriod) return Double.NaN;
         int start = Math.max(0, end - safePeriod + 1);
         double sum = 0.0;
         int count = 0;

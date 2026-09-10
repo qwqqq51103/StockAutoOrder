@@ -15,6 +15,34 @@ import static org.junit.Assert.assertEquals;
 
 public class RetailStrategySettingsPanelTest {
     @Test
+    public void simplifiedControlsHaveExplanationsAndPreserveAdvancedValues() throws Exception {
+        javax.swing.SwingUtilities.invokeAndWait(() -> {
+            var panel = new RetailStrategySettingsPanel(c -> {}, () -> {}, () -> {});
+            var config = new RetailStrategyConfig(RetailLogicModel.MIXED,
+                    0.03, 8, 0.012, 26, 74, 0.35, 0.04, 7, 45);
+            panel.setConfig(config);
+            assertEquals(6, countExplainedSpinners(panel));
+            var actual = panel.toConfig();
+            assertEquals(config.rsiBuy, actual.rsiBuy, 0);
+            assertEquals(config.rsiSell, actual.rsiSell, 0);
+            assertEquals(config.trendEntry, actual.trendEntry, 0);
+            assertEquals(config.macdHistEntry, actual.macdHistEntry, 0);
+            assertEquals(config.lossCooldownPerLoss, actual.lossCooldownPerLoss);
+        });
+    }
+
+    private static int countExplainedSpinners(Container parent) {
+        int count = 0;
+        for (Component child : parent.getComponents()) {
+            if (child instanceof javax.swing.JSpinner spinner) {
+                org.junit.Assert.assertNotNull(spinner.getToolTipText());
+                count++;
+            } else if (child instanceof Container container) count += countExplainedSpinners(container);
+        }
+        return count;
+    }
+
+    @Test
     public void setConfigAndToConfigRoundTripModelAndPercentValues() {
         RetailStrategySettingsPanel panel = new RetailStrategySettingsPanel(c -> { }, () -> { }, () -> { });
         RetailStrategyConfig config = new RetailStrategyConfig(
@@ -38,6 +66,27 @@ public class RetailStrategySettingsPanelTest {
         assertEquals(0.012, actual.spreadLimitRatio, 0.0001);
         assertEquals(12, actual.minTradeWaitTicks);
         assertEquals("趨勢追隨", panel.selectedLabel());
+    }
+
+    @Test
+    public void detailedActivityControlsRoundTrip() {
+        RetailStrategySettingsPanel panel = new RetailStrategySettingsPanel(c -> {}, () -> {}, () -> {});
+        var activity = new StockMainAction.model.bot.RetailActivityConfig(0.5, 15, 90, 12, 0.40, 0.006, 0.012);
+        panel.setConfig(new RetailStrategyConfig(RetailLogicModel.MIXED,
+                0.03, 8, 0.008, 30, 70, 0.2, 0.02, 3, 20, activity));
+        assertEquals(activity, panel.toConfig().activity);
+        String descriptions = textAreas(panel);
+        org.junit.Assert.assertTrue(descriptions.contains("0.60%～1.20%"));
+        org.junit.Assert.assertTrue(descriptions.contains("90 ticks"));
+    }
+
+    private static String textAreas(Container parent) {
+        StringBuilder text = new StringBuilder();
+        for (Component child : parent.getComponents()) {
+            if (child instanceof javax.swing.JTextArea area) text.append(area.getText());
+            else if (child instanceof Container container) text.append(textAreas(container));
+        }
+        return text.toString();
     }
 
     @Test

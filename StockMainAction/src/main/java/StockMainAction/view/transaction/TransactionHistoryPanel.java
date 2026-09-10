@@ -213,7 +213,18 @@ public final class TransactionHistoryPanel extends JPanel {
     }
 
     private void addTableTab(JTabbedPane tabs, String title, View view) {
-        JTable table = new JTable(tableModels.get(view));
+        JTable table = new JTable(tableModels.get(view)) {
+            @Override public String getToolTipText(java.awt.event.MouseEvent event) {
+                int row = rowAtPoint(event.getPoint());
+                int column = columnAtPoint(event.getPoint());
+                if (row < 0 || column < 0) return null;
+                int modelColumn = convertColumnIndexToModel(column);
+                return modelColumn == 7 || modelColumn == 8
+                        ? String.valueOf(getValueAt(row, column)) : null;
+            }
+        };
+        table.getColumnModel().getColumn(7).setPreferredWidth(190);
+        table.getColumnModel().getColumn(8).setPreferredWidth(190);
         tables.put(view, table);
         TableRowSorter<TransactionTableModel> sorter =
                 new TableRowSorter<>(tableModels.get(view));

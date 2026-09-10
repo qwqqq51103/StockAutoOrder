@@ -25,6 +25,65 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class StockMarketModelConcurrencyTest {
+    @Test public void opportunityAllocationUsesStableBotListsDuringReconfiguration() throws Exception {
+        try (StockMarketModel model = new StockMarketModel(42L, Clock.systemUTC())) {
+            StockMarketModel.RetailStrategyConfig c = StockMarketModel.RetailStrategyConfig.defaults();
+            model.setRetailStrategyConfig(new StockMarketModel.RetailStrategyConfig(c.model,
+                    c.riskPerTrade, 60, c.spreadLimitRatio, c.rsiBuy, c.rsiSell,
+                    c.trendEntry, c.macdHistEntry, c.minTradeWaitTicks, c.lossCooldownPerLoss, c.activity));
+            java.lang.reflect.Method decide = StockMarketModel.class.getDeclaredMethod("executeRetailInvestorDecisions");
+            decide.setAccessible(true); // Invoke directly so a swallowed tick exception cannot hide this race.
+            ExecutorService workers = Executors.newFixedThreadPool(2);
+            try {
+                CountDownLatch start = new CountDownLatch(1);
+                Future<?> configure = workers.submit(() -> {
+                    start.await();
+                    for (int i = 0; i < 2000; i++) model.configureEliteBots(false, i % 4);
+                    return null;
+                });
+                Future<?> decisions = workers.submit(() -> {
+                    start.await();
+                    for (int i = 0; i < 1000; i++) decide.invoke(model);
+                    return null;
+                });
+                start.countDown();
+                configure.get(15, TimeUnit.SECONDS);
+                decisions.get(15, TimeUnit.SECONDS);
+            } finally { workers.shutdownNow(); }
+        }
+    }
+
+    @Test public void botOrderLifetimeReleasesReservedCash() {
+        try (StockMarketModel model = new StockMarketModel(42L, Clock.systemUTC())) {
+            RetailInvestorAI retail = model.getRetailInvestors().get(0);
+            MarketSnapshot s = new MarketSnapshot(20, 10, 10, 50, 0, 0,
+                    9.9, 10.1, 1000, 1000, 5_000_000, 0);
+            retail.executeBotDecision(new BotDecision(BotDecision.Action.BUY,
+                    OrderType.LIMIT, 0.01, -1, 0.8, "lifetime test"), s);
+            assertTrue(retail.getAccount().getFrozenFunds() > 0);
+            retail.maintainBotOrders(49, 30);
+            assertTrue(retail.getAccount().getFrozenFunds() > 0);
+            retail.maintainBotOrders(50, 30);
+            assertEquals(0, retail.getAccount().getFrozenFunds(), 0.001);
+        }
+    }
+
+    @Test public void singleRemainingShareCanBeLiquidated() {
+        try (StockMarketModel model = new StockMarketModel(42L, Clock.systemUTC())) {
+            RetailInvestorAI retail = model.getRetailInvestors().get(0);
+            TestTrader seller = new TestTrader("seller");
+            model.getOrderBook().submitSellOrder(Order.createLimitSellOrder(10, 1, seller), 10);
+            model.getOrderBook().marketBuy(retail, 1);
+            assertEquals(1, retail.getAccount().getTotalStocks());
+            model.getOrderBook().submitBuyOrder(Order.createLimitBuyOrder(10, 1, seller), 10);
+            MarketSnapshot s = new MarketSnapshot(20, 10, 10, 50, 0, 0,
+                    10, 10.1, 1, 1, retail.getAccount().getAvailableFunds(), 1);
+            retail.executeBotDecision(new BotDecision(BotDecision.Action.SELL,
+                    OrderType.MARKET, 0.25, 0, 0.9, "dust exit"), s);
+            assertEquals(0, retail.getAccount().getTotalStocks());
+        }
+    }
+
     @Test
     public void marketWideOpportunityRateScalesWithTickDuration() {
         assertEquals(5.0 / 60.0,

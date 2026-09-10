@@ -16,6 +16,13 @@ public final class EliteBotCoordinator {
     private volatile int nextApiTick;
     private volatile long nextApiAtNanos;
     private volatile String status;
+    private volatile StockMainAction.model.game.MarketEventDefinition.Effect eventEffect = StockMainAction.model.game.MarketEventDefinition.Effect.none();
+    private volatile long eventEpoch;
+    public void configureEvent(StockMainAction.model.game.MarketEventDefinition.Effect effect) {
+        if (!eventEffect.equals(effect)) { eventEpoch++; ready.set(null); }
+        eventEffect = effect;
+        fallback.configureEvent(effect);
+    }
 
     public EliteBotCoordinator(String botId, AiDecisionProvider api) {
         this(botId, api, BotPersonality.BALANCED);
@@ -34,6 +41,12 @@ public final class EliteBotCoordinator {
     }
 
     public BotDecision decide(MarketSnapshot snapshot, boolean aggressiveOpportunity) {
+        if (eventEffect.active()) {
+            ready.set(null);
+            BotDecision local = fallback.decide(snapshot, false);
+            status = "事件反應（本機風控）：" + fallback.status();
+            return local;
+        }
         TimedDecision apiDecision = ready.getAndSet(null);
         if (apiDecision != null && snapshot.tick() - apiDecision.tick <= DECISION_TTL_TICKS) {
             status = "OpenAI API";
@@ -51,8 +64,13 @@ public final class EliteBotCoordinator {
         nextApiTick = snapshot.tick() + API_INTERVAL_TICKS;
         nextApiAtNanos = now + API_MIN_INTERVAL_NANOS;
         CompletableFuture<BotDecision> future = api.request(botId, snapshot);
+        long requestEpoch = eventEpoch;
         pending = future;
         future.whenComplete((decision, failure) -> {
+            if (requestEpoch != eventEpoch) {
+                pending = null;
+                return;
+            }
             if (failure == null && decision != null) {
                 ready.set(new TimedDecision(snapshot.tick(), decision));
                 status = "API 決策已更新";
@@ -65,5 +83,8 @@ public final class EliteBotCoordinator {
 
     public String status() { return status; }
     public void configure(RetailBotConfig config) { fallback.configure(config); }
+    public boolean canTakeOpportunity(MarketSnapshot snapshot) {
+        return !eventEffect.active() && ready.get() == null && fallback.canTakeOpportunity(snapshot);
+    }
     private record TimedDecision(int tick, BotDecision decision) { }
 }

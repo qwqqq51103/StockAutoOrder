@@ -27,6 +27,7 @@ public class NoiseTraderAI implements Trader {
     private final String traderId;
     private final OrderBook orderBook;
     private final Stock stock;
+    private final StockMarketModel model;
     private final UserAccount account;
     private final Random random;
 
@@ -39,10 +40,10 @@ public class NoiseTraderAI implements Trader {
     private volatile StockMarketModel.NoiseAdaptiveConfig adaptiveConfig;
 
     // [ADAPT] 參數上限/下限
-    private int baseCooldownMin = 1;
-    private int baseCooldownMax = 3;
-    private int baseVolMin = 10;
-    private int baseVolMax = 200;
+    private volatile NoiseTradingConfig tradingConfig = NoiseTradingConfig.defaults();
+    public void setTradingConfig(NoiseTradingConfig config) {
+        tradingConfig = java.util.Objects.requireNonNull(config);
+    }
 
     public NoiseTraderAI(double initialCash, int initialStocks, String traderId,
                          StockMarketModel model, OrderBook orderBook, Stock stock) {
@@ -54,6 +55,7 @@ public class NoiseTraderAI implements Trader {
         this.traderId = (traderId == null ? "NoiseTrader" : traderId);
         this.orderBook = orderBook;
         this.stock = stock;
+        this.model = model;
         this.account = new UserAccount(initialCash, initialStocks);
         this.random = java.util.Objects.requireNonNull(random, "random");
     }
@@ -110,6 +112,13 @@ public class NoiseTraderAI implements Trader {
      */
     public void makeDecision() {
         if (orderBook == null || stock == null) return;
+        NoiseTradingConfig baseline = tradingConfig;
+        if (!baseline.enabled()) return;
+        var event = model == null ? StockMainAction.model.game.MarketEventDefinition.Effect.none()
+                : model.getEventEffect(StockMainAction.model.game.MarketEventDefinition.Role.NOISE, getDisplayName());
+        var impact = event.impact();
+        if (event.active() && (impact.activity() == 0 || impact.volumeMultiplier() == 0)) return;
+        cooldownTicks = Math.min(cooldownTicks, baseline.cooldownMax());
         if (cooldownTicks > 0) {
             cooldownTicks--;
             return;
@@ -134,8 +143,8 @@ public class NoiseTraderAI implements Trader {
 
         // [BASELINE] 保底撤單：不論是否啟用自適應，只要掛單離 mid 太遠就偶爾撤掉幾張，避免長時間堆積
         try {
-            if (random.nextDouble() < 0.12) {
-                cancelFarOrdersBaseline(bestBid, bestAsk);
+            if (random.nextDouble() < baseline.cancelProbability()) {
+                cancelFarOrdersBaseline(bestBid, bestAsk, baseline.cancelDeviation());
             }
         } catch (Exception ignore) { logOptionalFailure(ignore); }
 
@@ -157,19 +166,31 @@ public class NoiseTraderAI implements Trader {
 
         // 偏向哪一邊：用多/空命中率差做 bias
         double bias = Math.max(-1.0, Math.min(1.0, (longHit - shortHit))); // >0 偏多
-        double buyProb = 0.5 + (followTrend ? bias : -bias) * cfg.biasWeight;
-        buyProb = Math.max(0.1, Math.min(0.9, buyProb));
+        double buyProb = baseline.buyProbability() + (followTrend ? bias : -bias) * cfg.biasWeight;
+        if (event.active()) buyProb += impact.direction() * 0.5;
+        buyProb = Math.max(0, Math.min(1, buyProb));
         boolean buySide = random.nextDouble() < buyProb;
 
         // 下單頻率（冷卻）：命中率高→更頻繁；命中率低→更保守
         double freqFactor = useAdaptive ? Math.max(0.7, Math.min(1.6, 0.7 + avgHit)) : 1.0;
-        int cdMin = Math.max(1, (int) Math.round(baseCooldownMin / freqFactor));
-        int cdMax = Math.max(cdMin, (int) Math.round(baseCooldownMax / freqFactor));
+        if (event.active()) freqFactor *= impact.activity();
+        int cdMin = Math.max(1, (int) Math.round(baseline.cooldownMin() / freqFactor));
+        int cdMax = Math.max(cdMin, (int) Math.round(baseline.cooldownMax() / freqFactor));
 
         // 單量：命中率高→放大；命中率低→縮小
         double volScale = useAdaptive ? Math.max(0.6, Math.min(2.0, 0.5 + 1.5 * avgHit)) : 1.0;
-        int vol = baseVolMin + random.nextInt(Math.max(1, baseVolMax - baseVolMin + 1));
+        if (event.active()) volScale *= impact.volumeMultiplier();
+        int vol = baseline.volumeMin() + random.nextInt(baseline.volumeMax() - baseline.volumeMin() + 1);
         vol = (int) Math.max(1, Math.round(vol * volScale));
+        if (buySide && bestAsk > 0) {
+            vol = Math.min(vol, (int)Math.floor(account.getAvailableFunds() / bestAsk));
+        } else if (!buySide) {
+            vol = Math.min(vol, account.getStockInventory());
+        }
+        if (vol <= 0) {
+            cooldownTicks = Math.max(1, cdMax);
+            return;
+        }
 
         // 追價幅度：順勢且命中率高才追價（以 tick 為單位）
         int chaseTicks = 0;
@@ -180,9 +201,13 @@ public class NoiseTraderAI implements Trader {
         }
 
         // 市價/限價比例：順勢且命中率高→更多市價吃單；逆勢或命中率低→更多限價掛單（需要撤單）
-        double marketProb = useAdaptive ? (followTrend ? (0.35 + 0.6 * avgHit) : (0.15 + 0.3 * avgHit)) : 0.5;
-        marketProb = Math.max(cfg.marketProbMin, Math.min(cfg.marketProbMax, marketProb));
+        double marketProb = useAdaptive
+                ? baseline.marketProbability() + (followTrend ? 0.6 : -0.3) * (avgHit - 0.5)
+                : baseline.marketProbability();
+        marketProb = useAdaptive ? Math.max(cfg.marketProbMin, Math.min(cfg.marketProbMax, marketProb))
+                : marketProb;
         boolean useMarket = random.nextDouble() < marketProb;
+        if (event.active()) useMarket |= random.nextDouble() < impact.aggression();
 
         // 撤單：命中率低→更常撤（避免掛著變成倉位累積）
         if (useAdaptive && avgHit < 0.5) {
@@ -268,7 +293,7 @@ public class NoiseTraderAI implements Trader {
     }
 
     // 保底撤單策略：只撤自己的掛單（避免 traderType 比對/多交易者共用 type 時抓錯單）
-    private void cancelFarOrdersBaseline(double bestBid, double bestAsk) {
+    private void cancelFarOrdersBaseline(double bestBid, double bestAsk, double deviation) {
         try {
             double mid = (bestBid > 0 && bestAsk > 0 && bestBid <= bestAsk)
                     ? (bestBid + bestAsk) / 2.0
@@ -276,7 +301,7 @@ public class NoiseTraderAI implements Trader {
             if (mid <= 0) return;
 
             // 硬門檻：離 mid 超過 1.5% 就算太遠（可再視需求參數化）
-            double th = 0.015;
+            double th = deviation;
             int toCancel = 2;
 
             List<Order> buys = orderBook.getBuyOrders();

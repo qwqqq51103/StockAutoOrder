@@ -93,6 +93,11 @@ public class MainForceStrategyWithOrderBook implements Trader {
     }
 
     public String getPhaseName() {
+        if (model != null) {
+            var effect = model.getEventEffect(
+                    StockMainAction.model.game.MarketEventDefinition.Role.MAIN_FORCE, getDisplayName());
+            if (effect.active()) return "事件：" + effect.label();
+        }
         return phase.name();
     }
 
@@ -107,6 +112,7 @@ public class MainForceStrategyWithOrderBook implements Trader {
     
     // 訂單管理相關（可由 UI 調整）
     private final OrderAgeTracker orderAges;
+    private final Clock clock;
     private int orderManagementCounter = 0;
     private int orderManagementIntervalTicks = 20; // 每 N 個週期檢查一次
 
@@ -335,6 +341,7 @@ public class MainForceStrategyWithOrderBook implements Trader {
         this.stock = stock;
         this.model = model;
         this.random = java.util.Objects.requireNonNull(random, "random");
+        this.clock = java.util.Objects.requireNonNull(clock, "clock");
         this.orderAges = new OrderAgeTracker(clock);
         this.account = new UserAccount(initialCash, initStock);
     }
@@ -442,6 +449,34 @@ public class MainForceStrategyWithOrderBook implements Trader {
     /**
      * 主力行為：根據市場狀況做出交易決策 - 增強版 支持各種訂單類型和更多策略選擇
      */
+    private int nextMarketEventTick;
+
+    private boolean reactToMarketEvent() {
+        if (model == null) return false;
+        var event = model.getEventEffect(StockMainAction.model.game.MarketEventDefinition.Role.MAIN_FORCE, getDisplayName());
+        if (!event.active()) return false;
+        var impact = event.impact();
+        int tick = model.getTimeStep();
+        if (impact.activity() == 0 || impact.volumeMultiplier() == 0 || tick < nextMarketEventTick) return true;
+        nextMarketEventTick = tick + Math.max(1, (int) Math.ceil(4 / impact.activity()));
+        boolean buy = random.nextDouble() < (1 + impact.direction()) / 2;
+        double price = stock.getPrice();
+        if (!Double.isFinite(price) || price <= 0) return true;
+        if (buy && getRiskFactor() >= 0.7) return true;
+        int volume = buy
+                ? (int) Math.min(Integer.MAX_VALUE, account.getAvailableFunds() / (price * 1.05) * 0.006 * impact.volumeMultiplier())
+                : (int) (account.getStockInventory() * 0.06 * impact.volumeMultiplier());
+        if (volume <= 0) return true;
+        if (buy) {
+            if (random.nextDouble() < impact.aggression()) 拉抬操作(volume);
+            else 吸籌操作(volume);
+        } else {
+            if (random.nextDouble() < impact.aggression()) 市價賣出操作(volume);
+            else 賣出操作(volume);
+        }
+        return true;
+    }
+
     public void makeDecision() {
         // 定期執行訂單管理
         orderManagementCounter++;
@@ -450,6 +485,7 @@ public class MainForceStrategyWithOrderBook implements Trader {
             manageOutdatedOrders();
         }
         
+        if (reactToMarketEvent()) return;
         try {
             double currentPrice = stock.getPrice();
             double availableFunds = account.getAvailableFunds();
@@ -1539,7 +1575,7 @@ public class MainForceStrategyWithOrderBook implements Trader {
         try {
             java.util.List<Transaction> recent = model.getRecentTransactions(50);
             if (recent.isEmpty()) return s;
-            long now = System.currentTimeMillis();
+            long now = clock.millis();
             long earliest = recent.get(0).getTimestamp();
             long spanMs = Math.max(1000L, now - earliest);
             long inVol = 0, outVol = 0, vol = 0;

@@ -35,7 +35,7 @@ public class GameFeatureTest {
         assertNull(engine.nextEvent(44));
         assertNotNull(engine.nextEvent(45));
         assertNull(engine.nextEvent(46));
-        assertNotNull(engine.nextEvent(165));
+        assertNotNull(engine.nextEvent(45 + Math.max(120, engine.frame().definition().durationTicks())));
     }
 
     @Test

@@ -21,14 +21,26 @@ public record MarketSnapshot(
         double stochasticK,
         double vwap,
         double averageVolume,
-        int lastTradeVolume) {
+        int lastTradeVolume,
+        double candlePatternScore,
+        String candlePatternLabel) {
+
+    public MarketSnapshot(int tick, double price, double sma, double rsi, double volatility,
+            double trend, double bestBid, double bestAsk, int bidVolume, int askVolume,
+            double availableFunds, int availableStocks, double totalFunds, int totalStocks,
+            double averageCost, int openOrderCount, double macdHistogram, double stochasticK,
+            double vwap, double averageVolume, int lastTradeVolume) {
+        this(tick, price, sma, rsi, volatility, trend, bestBid, bestAsk, bidVolume, askVolume,
+                availableFunds, availableStocks, totalFunds, totalStocks, averageCost, openOrderCount,
+                macdHistogram, stochasticK, vwap, averageVolume, lastTradeVolume, 0.0, "無明確型態");
+    }
 
     public MarketSnapshot(int tick, double price, double sma, double rsi, double volatility,
             double trend, double bestBid, double bestAsk, int bidVolume, int askVolume,
             double availableFunds, int availableStocks) {
         this(tick, price, sma, rsi, volatility, trend, bestBid, bestAsk, bidVolume, askVolume,
                 availableFunds, availableStocks, availableFunds, availableStocks, 0.0, 0,
-                Double.NaN, Double.NaN, Double.NaN, 0.0, 0);
+                Double.NaN, Double.NaN, Double.NaN, 0.0, 0, 0.0, "無明確型態");
     }
 
     public double spreadRatio() {

@@ -1,4 +1,5 @@
 package StockMainAction.model;
+import StockMainAction.model.core.Trader;
 
 import StockMainAction.controller.TechnicalIndicatorsCalculator;
 import StockMainAction.model.core.MatchingMode;
@@ -17,6 +18,8 @@ import StockMainAction.model.bot.MarketSnapshot;
 import StockMainAction.model.bot.OpenAiDecisionProvider;
 import StockMainAction.model.bot.RegimeAwareBotStrategy;
 import StockMainAction.model.bot.RetailBotConfig;
+import StockMainAction.model.strategy.CandlePatternAnalyzer;
+import StockMainAction.model.strategy.CandlePatternTracker;
 import StockMainAction.service.PersonalTradeService;
 import StockMainAction.util.logging.MarketLogger;
 import StockMainAction.util.logging.LogicAudit;
@@ -53,6 +56,8 @@ public class StockMarketModel implements AutoCloseable {
     private PersonalTradeService personalTradeService;
     // 小額噪音交易者（主動吃單/侵略性掛單，增加成交與波動）
     private List<NoiseTraderAI> noiseTraders;
+    private List<InstitutionalTraderAI> institutionalInvestors;
+    private final CandlePatternTracker candlePatternTracker = new CandlePatternTracker(10);
     private volatile List<EliteBotCoordinator> eliteBots = List.of();
     private volatile List<BotStrategy> localBotStrategies = List.of();
     private volatile int eliteBotCount;
@@ -150,6 +155,11 @@ public class StockMarketModel implements AutoCloseable {
     }
 
     private volatile NoiseAdaptiveConfig noiseAdaptiveConfig = NoiseAdaptiveConfig.defaults();
+    private volatile NoiseTradingConfig noiseTradingConfig = NoiseTradingConfig.defaults();
+    public NoiseTradingConfig getNoiseTradingConfig() { return noiseTradingConfig; }
+    public void setNoiseTradingConfig(NoiseTradingConfig value) {
+        noiseTradingConfig = java.util.Objects.requireNonNull(value);
+    }
 
     private volatile NoiseSignalQuality noiseSignalQuality;
 
@@ -230,6 +240,7 @@ public class StockMarketModel implements AutoCloseable {
         public final double macdHistEntry;     // >=0（MACD histogram 絕對值門檻）
         public final int minTradeWaitTicks;    // 最小交易間隔（ticks）
         public final int lossCooldownPerLoss;  // 連虧冷卻：每多 1 次連虧增加 ticks
+        public final StockMainAction.model.bot.RetailActivityConfig activity;
 
         public RetailStrategyConfig(
                 RetailLogicModel model,
@@ -243,6 +254,17 @@ public class StockMarketModel implements AutoCloseable {
                 int minTradeWaitTicks,
                 int lossCooldownPerLoss
         ) {
+            this(model, riskPerTrade, opportunityEventsPerMinute, spreadLimitRatio,
+                    rsiBuy, rsiSell, trendEntry, macdHistEntry, minTradeWaitTicks,
+                    lossCooldownPerLoss, StockMainAction.model.bot.RetailActivityConfig.defaults());
+        }
+
+        public RetailStrategyConfig(RetailLogicModel model, double riskPerTrade,
+                double opportunityEventsPerMinute, double spreadLimitRatio, double rsiBuy,
+                double rsiSell, double trendEntry, double macdHistEntry, int minTradeWaitTicks,
+                int lossCooldownPerLoss, StockMainAction.model.bot.RetailActivityConfig activity) {
+            this.activity = activity == null
+                    ? StockMainAction.model.bot.RetailActivityConfig.defaults() : activity;
             this.model = model == null ? RetailLogicModel.MIXED : model;
             this.riskPerTrade = riskPerTrade;
             this.opportunityEventsPerMinute = opportunityEventsPerMinute;
@@ -282,7 +304,7 @@ public class StockMarketModel implements AutoCloseable {
         if (cfg == null) return;
         // 夾值保護（避免 UI 填錯造成極端行為）
         RetailLogicModel m = cfg.model == null ? RetailLogicModel.MIXED : cfg.model;
-        double risk = Double.isFinite(cfg.riskPerTrade) ? Math.max(0.0, Math.min(0.5, cfg.riskPerTrade)) : 0.03;
+        double risk = Double.isFinite(cfg.riskPerTrade) ? Math.max(0.001, Math.min(0.15, cfg.riskPerTrade)) : 0.03;
         double events = Double.isFinite(cfg.opportunityEventsPerMinute)
                 ? Math.max(0.0, Math.min(60.0, cfg.opportunityEventsPerMinute)) : 5.0;
         double spr = Double.isFinite(cfg.spreadLimitRatio) ? Math.max(0.0, Math.min(0.05, cfg.spreadLimitRatio)) : 0.008;
@@ -293,7 +315,7 @@ public class StockMarketModel implements AutoCloseable {
         int wait = Math.max(0, Math.min(200, cfg.minTradeWaitTicks));
         int lossCd = Math.max(0, Math.min(500, cfg.lossCooldownPerLoss));
 
-        retailStrategyConfig = new RetailStrategyConfig(m, risk, events, spr, rb, rs, te, me, wait, lossCd);
+        retailStrategyConfig = new RetailStrategyConfig(m, risk, events, spr, rb, rs, te, me, wait, lossCd, cfg.activity);
         try {
             logger.info(String.format("更新散戶策略模型：%s, risk=%.2f%%, events=%.1f/min, spread<=%.2f%%",
                     m, risk * 100.0, events, spr * 100.0), "RETAIL_CONFIG");
@@ -311,6 +333,46 @@ public class StockMarketModel implements AutoCloseable {
     private volatile int simulationPeriodMillis = 1000;
     private final Random random;
     private final Clock clock;
+    private final StockMainAction.model.game.ScenarioEventEngine marketEvents;
+    private volatile StockMainAction.model.game.ScenarioEventEngine.Frame tickEvent;
+    private final java.util.Map<Trader, String> eventOrderStates = new java.util.IdentityHashMap<>();
+
+    private void refreshEventOrders() {
+        java.util.Map<Trader, StockMainAction.model.game.MarketEventDefinition.Role> roles = new java.util.IdentityHashMap<>();
+        roles.put(mainForce, StockMainAction.model.game.MarketEventDefinition.Role.MAIN_FORCE);
+        marketMakers.forEach(t -> roles.put(t, StockMainAction.model.game.MarketEventDefinition.Role.MARKET_MAKER));
+        noiseTraders.forEach(t -> roles.put(t, StockMainAction.model.game.MarketEventDefinition.Role.NOISE));
+        retailInvestors.forEach(t -> roles.put(t, StockMainAction.model.game.MarketEventDefinition.Role.RETAIL));
+        if (institutionalInvestors != null) institutionalInvestors.forEach(t -> roles.put(t,
+                switch (t.getInstitutionType()) {
+                    case FOREIGN -> StockMainAction.model.game.MarketEventDefinition.Role.FOREIGN;
+                    case INVESTMENT_TRUST -> StockMainAction.model.game.MarketEventDefinition.Role.INVESTMENT_TRUST;
+                    case DEALER -> StockMainAction.model.game.MarketEventDefinition.Role.DEALER;
+                }));
+        java.util.Set<Trader> changed = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        roles.forEach((trader, role) -> {
+            var effect = getEventEffect(role, trader.getDisplayName());
+            String key = effect.active() ? tickEvent.sequence() + ":" + tickEvent.phase() : "";
+            String previous = eventOrderStates.put(trader, key);
+            if (!key.equals(previous == null ? "" : previous)) changed.add(trader);
+        });
+        if (changed.isEmpty()) return;
+        var orders = new java.util.ArrayList<>(orderBook.getBuyOrders());
+        orders.addAll(orderBook.getSellOrders());
+        for (Order order : orders) if (changed.contains(order.getTrader())) orderBook.cancelOrder(order.getId());
+    }
+
+    public StockMainAction.model.game.ScenarioEventEngine getMarketEvents() { return marketEvents; }
+    public StockMainAction.model.game.MarketEventDefinition.Effect getEventEffect(
+            StockMainAction.model.game.MarketEventDefinition.Role role, String identity) {
+        var frame = tickEvent;
+        return frame == null ? StockMainAction.model.game.MarketEventDefinition.Effect.none() : frame.effect(role, identity);
+    }
+    /** Advances event state and reconciles stale NPC orders before actor decisions. */
+    void advanceMarketEventState() {
+        tickEvent = marketEvents.advance(timeStep);
+        refreshEventOrders();
+    }
     private volatile boolean closed;
 
     // 配置參數
@@ -325,7 +387,9 @@ public class StockMarketModel implements AutoCloseable {
     private double marketMakerInitialCash = 6500000; // 每個做市商初始現金
     private int marketMakerInitialStocks = 50000;     // 每個做市商初始持股
     private double noiseTraderInitialCash = 3000000;   // 每個噪音交易者初始現金
-    private int noiseTraderInitialStocks = 50000;      // 每個噪音交易者初始持股
+    private int noiseTraderInitialStocks = 30000;      // 每個噪音交易者初始持股（部分庫存移交三大法人）
+    private static final int FOREIGN_COUNT = 2, TRUST_COUNT = 2, DEALER_COUNT = 3;
+    private static final int FOREIGN_INITIAL_STOCKS = 40000, TRUST_INITIAL_STOCKS = 25000, DEALER_INITIAL_STOCKS = 10000;
 
     // 用於報酬率計算：記錄初始化時的股價（讓初始持股能換算成初始淨值）
     private double initialStockPrice = 10.0;
@@ -492,6 +556,20 @@ public class StockMarketModel implements AutoCloseable {
             }
         }
 
+        // 三大法人
+        if (institutionalInvestors != null) {
+            for (InstitutionalTraderAI investor : institutionalInvestors) {
+                if (investor == null || investor.getAccount() == null) continue;
+                UserAccount acc = investor.getAccount();
+                double assets = acc.getTotalFunds() + acc.getTotalStocks() * px;
+                double initAssets = investor.getInitialAssets();
+                double pct = initAssets > 0 ? (assets - initAssets) / initAssets * 100.0 : 0.0;
+                out.add(new TraderSnapshot(investor.getDisplayName(), investor.getInstitutionType().label(),
+                        acc.getAvailableFunds(), acc.getFrozenFunds(), acc.getStockInventory(), acc.getFrozenStocks(),
+                        assets, pct, investor.getStatus()));
+            }
+        }
+
         // 散戶（多個）
         if (retailInvestors != null) {
             for (int i = 0; i < retailInvestors.size(); i++) {
@@ -512,7 +590,8 @@ public class StockMarketModel implements AutoCloseable {
                         acc.getFrozenStocks(),
                         assets,
                         pct,
-                        i < eliteBots.size() ? eliteBots.get(i).status() : localBotStatus(i)
+                        (i < eliteBots.size() ? eliteBots.get(i).status() : localBotStatus(i))
+                                + "；" + ri.getBotExecutionStatus()
                 ));
             }
         }
@@ -566,6 +645,7 @@ public class StockMarketModel implements AutoCloseable {
         this.noiseSignalQuality = new NoiseSignalQuality(0.5, 0.5, 0, clock.millis(), false);
         initializeSimulation();
         this.technicalCalculator = new TechnicalIndicatorsCalculator();
+        this.marketEvents = new StockMainAction.model.game.ScenarioEventEngine(random.nextLong());
     }
 
     // 設定事件模式參數（由 UI 下發）
@@ -633,6 +713,9 @@ public class StockMarketModel implements AutoCloseable {
             // 初始化散戶
             initializeRetailInvestors(initialRetails);
 
+            // 初始化三大法人；初始持股由原噪音庫存重新分配，市場總股數維持不變。
+            initializeInstitutionalInvestors();
+
             // 初始化用戶投資者
             userInvestor = new PersonalAI(
                     initialPersonalCash, "Personal", this, orderBook, stock, childRandom());
@@ -658,8 +741,9 @@ public class StockMarketModel implements AutoCloseable {
                     marketMakerInitialStocks,
                     this,
                     orderBook,
-                    childRandom()
+                    childRandom(), clock
             );
+            mm.setDisplayName("做市商 " + (i + 1));
             marketMakers.add(mm);
         }
     }
@@ -745,12 +829,37 @@ public class StockMarketModel implements AutoCloseable {
 
             isRunning = true;
             executorService = Executors.newScheduledThreadPool(1);
+            ScheduledExecutorService scheduledExecutor = executorService;
             simulationFuture = executorService.scheduleAtFixedRate(() -> {
-            try {
-                if (!isRunning || Thread.currentThread().isInterrupted()) {
-                    return;
+                synchronized (simulationLifecycleLock) {
+                    if (!closed && isRunning && executorService == scheduledExecutor
+                            && !Thread.currentThread().isInterrupted()) runSimulationTick();
                 }
+            }, initialDelay, period, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private void initializeInstitutionalInvestors() {
+        institutionalInvestors = new ArrayList<>();
+        for (int i = 1; i <= FOREIGN_COUNT; i++) institutionalInvestors.add(new InstitutionalTraderAI(
+                InstitutionalTraderAI.Type.FOREIGN, i, 20_000_000, FOREIGN_INITIAL_STOCKS,
+                this, orderBook, stock, childRandom()));
+        for (int i = 1; i <= TRUST_COUNT; i++) institutionalInvestors.add(new InstitutionalTraderAI(
+                InstitutionalTraderAI.Type.INVESTMENT_TRUST, i, 12_000_000, TRUST_INITIAL_STOCKS,
+                this, orderBook, stock, childRandom()));
+        for (int i = 1; i <= DEALER_COUNT; i++) institutionalInvestors.add(new InstitutionalTraderAI(
+                InstitutionalTraderAI.Type.DEALER, i, 8_000_000, DEALER_INITIAL_STOCKS,
+                this, orderBook, stock, childRandom()));
+    }
+
+    /** Shared single-tick path for the scheduler and package-local deterministic simulations. */
+    void runSimulationTick() {
+        synchronized (simulationLifecycleLock) {
+            if (closed) throw new IllegalStateException("StockMarketModel is closed");
+            try {
                 timeStep++;
+                candlePatternTracker.update(timeStep - 1, stock.getPrice(), lastTradeVolume);
+                advanceMarketEventState();
 
                 // 1. 市場行為：模擬市場的訂單提交
                 try {
@@ -776,6 +885,7 @@ public class StockMarketModel implements AutoCloseable {
                             try {
                                 nt.setNoiseSignalQuality(q);
                                 nt.setNoiseAdaptiveConfig(cfg);
+                                nt.setTradingConfig(noiseTradingConfig);
                                 nt.makeDecision();
                             } catch (Exception ex) {
                                 logger.warn("Noise trader tick failed: " + ex.getMessage(), "MARKET_BEHAVIOR");
@@ -785,6 +895,14 @@ public class StockMarketModel implements AutoCloseable {
                     logger.info(String.format("市場行為模擬：時間步長 %d", timeStep), "MARKET_BEHAVIOR");
                 } catch (Exception e) {
                     logger.error("市場行為模擬發生錯誤：" + e.getMessage(), "MARKET_BEHAVIOR");
+                }
+
+                // 1c. 三大法人：不同週期、倉位及事件敏感度的方向性交易。
+                if (institutionalInvestors != null) {
+                    for (InstitutionalTraderAI investor : institutionalInvestors) {
+                        try { investor.makeDecision(); }
+                        catch (Exception ex) { logger.warn(investor.getDisplayName() + " tick failed: " + ex.getMessage(), "INSTITUTIONAL_BEHAVIOR"); }
+                    }
                 }
 
                 // 2. 散戶行為：執行散戶決策
@@ -826,7 +944,6 @@ public class StockMarketModel implements AutoCloseable {
             } catch (Exception e) {
                 logger.error("主模擬流程發生未處理的錯誤：" + e.getMessage(), "MARKET_SIMULATION");
             }
-            }, initialDelay, period, TimeUnit.MILLISECONDS);
         }
     }
 
@@ -1067,22 +1184,30 @@ public class StockMarketModel implements AutoCloseable {
      * 讓所有自動化散戶做出決策並提交訂單
      */
     private void executeRetailInvestorDecisions() {
+        for (RetailInvestorAI investor : retailInvestors) {
+            investor.maintainBotOrders(timeStep, retailStrategyConfig.activity.orderLifetimeTicks());
+        }
         List<EliteBotCoordinator> coordinators = eliteBots;
         List<BotStrategy> localStrategies = localBotStrategies;
         BotMarketFrame frame = createBotMarketFrame();
         RetailBotConfig botConfig = currentRetailBotConfig();
-        java.util.Set<Integer> aggressiveBots = selectAggressiveOpportunityBots();
+        java.util.Set<Integer> aggressiveBots = selectAggressiveOpportunityBots(
+                frame, botConfig, coordinators, localStrategies);
         for (int i = 0; i < retailInvestors.size(); i++) {
             RetailInvestorAI investor = retailInvestors.get(i);
             MarketSnapshot snapshot = createMarketSnapshot(frame, investor);
+            var eventEffect = getEventEffect(StockMainAction.model.game.MarketEventDefinition.Role.RETAIL,
+                    investor.getDisplayName());
             if (i < coordinators.size()) {
                 coordinators.get(i).configure(botConfig);
+                coordinators.get(i).configureEvent(eventEffect);
                 BotDecision decision = coordinators.get(i).decide(snapshot, aggressiveBots.contains(i));
                 investor.executeBotDecision(decision, snapshot);
             } else {
                 BotStrategy strategy = i < localStrategies.size()
                         ? localStrategies.get(i) : new RegimeAwareBotStrategy(BotPersonality.forIndex(i), i);
                 strategy.configure(botConfig);
+                strategy.configureEvent(eventEffect);
                 investor.executeBotDecision(strategy.decide(snapshot, aggressiveBots.contains(i)), snapshot);
             }
         }
@@ -1093,19 +1218,35 @@ public class StockMarketModel implements AutoCloseable {
         RetailBotConfig.LogicMode mode = RetailBotConfig.LogicMode.valueOf(cfg.model.name());
         return new RetailBotConfig(mode, cfg.riskPerTrade, cfg.spreadLimitRatio,
                 cfg.rsiBuy, cfg.rsiSell, cfg.trendEntry, cfg.macdHistEntry,
-                cfg.minTradeWaitTicks, cfg.lossCooldownPerLoss);
+                cfg.minTradeWaitTicks, cfg.lossCooldownPerLoss, cfg.activity);
     }
 
     /** Allocates a market-wide expected event rate, independent of bot count and tick speed. */
-    private java.util.Set<Integer> selectAggressiveOpportunityBots() {
+    private java.util.Set<Integer> selectAggressiveOpportunityBots(BotMarketFrame frame, RetailBotConfig config,
+            List<EliteBotCoordinator> coordinators, List<BotStrategy> localStrategies) {
         int population = retailInvestors == null ? 0 : retailInvestors.size();
         double eventsPerTick = expectedRetailEventsPerTick(
                 retailStrategyConfig.opportunityEventsPerMinute, simulationPeriodMillis);
         int eventCount = (int) Math.floor(eventsPerTick);
         if (random.nextDouble() < eventsPerTick - eventCount) eventCount++;
-        eventCount = Math.min(population, eventCount);
+        List<Integer> eligible = new ArrayList<>();
+        if (eventCount > 0) for (int i = 0; i < population; i++) {
+            MarketSnapshot snapshot = createMarketSnapshot(frame, retailInvestors.get(i));
+            boolean ready;
+            if (i < coordinators.size()) {
+                EliteBotCoordinator bot = coordinators.get(i);
+                bot.configure(config);
+                ready = bot.canTakeOpportunity(snapshot);
+            } else if (i < localStrategies.size()) {
+                BotStrategy bot = localStrategies.get(i);
+                bot.configure(config);
+                ready = bot.canTakeOpportunity(snapshot);
+            } else ready = false;
+            if (ready) eligible.add(i);
+        }
+        eventCount = Math.min(eligible.size(), eventCount);
         java.util.Set<Integer> selected = new java.util.HashSet<>();
-        while (selected.size() < eventCount) selected.add(random.nextInt(population));
+        while (selected.size() < eventCount) selected.add(eligible.remove(random.nextInt(eligible.size())));
         return selected;
     }
 
@@ -1146,7 +1287,9 @@ public class StockMarketModel implements AutoCloseable {
 
     private String localBotStatus(int index) {
         List<BotStrategy> strategies = localBotStrategies;
-        if (index >= 0 && index < strategies.size() && strategies.get(index) instanceof RegimeAwareBotStrategy local) {
+        if (index >= 0 && index < strategies.size()
+                && strategies.get(index) instanceof RegimeAwareBotStrategy) {
+            RegimeAwareBotStrategy local = (RegimeAwareBotStrategy) strategies.get(index);
             return "本機策略：" + local.status();
         }
         return "本機策略";
@@ -1178,7 +1321,7 @@ public class StockMarketModel implements AutoCloseable {
                 account.getAvailableFunds(), account.getStockInventory(), account.getTotalFunds(),
                 account.getTotalStocks(), investor.getAverageCostPrice(), frame.openOrders().getOrDefault(investor, 0),
                 frame.macdHistogram(), frame.stochasticK(), frame.vwap(), frame.averageVolume(),
-                frame.lastTradeVolume());
+                frame.lastTradeVolume(), getCandlePatternSignal().score(), getCandlePatternSignal().label());
     }
 
     /**
@@ -1224,7 +1367,9 @@ public class StockMarketModel implements AutoCloseable {
                 Math.max(0, marketMakerCount), Math.max(0, marketMakerInitialStocks));
         int noiseStocks = Math.multiplyExact(
                 Math.max(0, noiseTraderCount), Math.max(0, noiseTraderInitialStocks));
-        return Math.addExact(marketMakerStocks, noiseStocks);
+        int institutionalStocks = FOREIGN_COUNT * FOREIGN_INITIAL_STOCKS
+                + TRUST_COUNT * TRUST_INITIAL_STOCKS + DEALER_COUNT * DEALER_INITIAL_STOCKS;
+        return Math.addExact(Math.addExact(marketMakerStocks, noiseStocks), institutionalStocks);
     }
 
     /**
@@ -1277,15 +1422,22 @@ public class StockMarketModel implements AutoCloseable {
         }
         totalInventory += noiseAvail + noiseFrozen;
 
+        int institutionalAvail = 0, institutionalFrozen = 0;
+        if (institutionalInvestors != null) for (InstitutionalTraderAI investor : institutionalInvestors) {
+            institutionalAvail += investor.getAccount().getStockInventory();
+            institutionalFrozen += investor.getAccount().getFrozenStocks();
+        }
+        totalInventory += institutionalAvail + institutionalFrozen;
+
         // 稽核分解
         LogicAudit.info("INVENTORY_BREAKDOWN", String.format(
-                "main(avail=%d,frozen=%d) retail(avail=%d,frozen=%d) user(a=%d,f=%d) market(a=%d,f=%d) noise(a=%d,f=%d)",
+                "main(avail=%d,frozen=%d) retail(avail=%d,frozen=%d) user(a=%d,f=%d) market(a=%d,f=%d) noise(a=%d,f=%d) institutional(a=%d,f=%d)",
                 mainForceAvail, mainForceFrozen,
                 sumRetailAvail, sumRetailFrozen,
                 userInvestor != null ? userInvestor.getAccount().getStockInventory() : 0,
                 userInvestor != null ? userInvestor.getAccount().getFrozenStocks() : 0,
                 marketAvail, marketFrozen,
-                noiseAvail, noiseFrozen));
+                noiseAvail, noiseFrozen, institutionalAvail, institutionalFrozen));
 
         return totalInventory;
     }
@@ -1546,6 +1698,12 @@ public class StockMarketModel implements AutoCloseable {
     public List<NoiseTraderAI> getNoiseTraders() {
         return noiseTraders == null ? new ArrayList<>() : new ArrayList<>(noiseTraders);
     }
+
+    public List<InstitutionalTraderAI> getInstitutionalInvestors() {
+        return institutionalInvestors == null ? new ArrayList<>() : new ArrayList<>(institutionalInvestors);
+    }
+
+    public CandlePatternAnalyzer.Signal getCandlePatternSignal() { return candlePatternTracker.signal(); }
 
     // 新增：取得散戶清單（唯讀快照）
     public List<RetailInvestorAI> getRetailInvestors() {

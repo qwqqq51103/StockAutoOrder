@@ -88,6 +88,34 @@ public class Transaction {
     private String id;
     private Order buyOrder;
     private Order sellOrder;
+    private String buyerName;
+    private String sellerName;
+
+    /** Called by the matching engine before publishing a committed fill. */
+    void captureParticipants(Order buy, Order sell) {
+        buyOrder = Objects.requireNonNull(buy, "buy");
+        sellOrder = Objects.requireNonNull(sell, "sell");
+        buyerName = buy.getTrader().getDisplayName();
+        sellerName = sell.getTrader().getDisplayName();
+    }
+
+    public String getBuyerName() { return participantName(true); }
+    public String getSellerName() { return participantName(false); }
+
+    private String participantName(boolean buyer) {
+        String recorded = buyer ? buyerName : sellerName;
+        if (recorded != null) return recorded;
+        Trader trader = buyer ? getBuyer() : getSeller();
+        if (trader != null) return trader.getDisplayName();
+        // Legacy market records only retained categories; never invent a missing individual ID.
+        if (isMarketOrder) {
+            if (buyer == buyerInitiated) return Trader.displayType(initiatingTraderType);
+            if (fillRecords != null && !fillRecords.isEmpty()) return fillRecords.stream()
+                    .map(fill -> Trader.displayType(fill.getCounterpartyType())).distinct()
+                    .collect(java.util.stream.Collectors.joining("、"));
+        }
+        return "未記錄身分（舊資料）";
+    }
     private double price;
     private int volume;
     private long timestamp;

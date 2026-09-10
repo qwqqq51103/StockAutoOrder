@@ -23,6 +23,23 @@ public interface Trader {
      */
     String getTraderType();
 
+    /** Human-readable identity, separate from the stable strategy/accounting category. */
+    default String getDisplayName() { return displayType(getTraderType()); }
+
+    static String displayType(String type) {
+        if (type == null || type.isBlank()) return "未記錄身分（舊資料）";
+        return switch (type) {
+            case "PERSONAL" -> "用戶";
+            case "MAIN_FORCE" -> "主力";
+            case "FOREIGN" -> "外資（未記錄編號）";
+            case "INVESTMENT_TRUST" -> "投信（未記錄編號）";
+            case "DEALER" -> "自營商（未記錄編號）";
+            case "RETAIL_INVESTOR" -> "散戶（未記錄編號）";
+            case "MarketBehavior", "MARKET_BEHAVIOR" -> "做市商（未記錄編號）";
+            default -> type;
+        };
+    }
+
     /**
      * 更新交易者在交易後的帳戶狀態
      * @param type 交易類型（"buy" 或 "sell"）

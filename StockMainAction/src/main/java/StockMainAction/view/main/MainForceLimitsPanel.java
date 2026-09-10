@@ -146,6 +146,10 @@ public class MainForceLimitsPanel extends JPanel {
         bottom.add(presetButton);
         bottom.add(applyButton);
 
+        JTextAreaHelp help = new JTextAreaHelp("主力策略會依吸籌、拉抬、出貨、洗盤階段調整掛單。\n"
+                + "ticks 是模擬步數；偏離上限與取消界線控制舊單撤換；風險權重決定曝險、浮虧、回撤、波動與趨勢的縮量程度。\n"
+                + "所有設定仍受帳戶可用現金、可用持股與撮合規則約束，不會直接修改價格或帳務。");
+        add(help, BorderLayout.NORTH);
         add(new JScrollPane(form), BorderLayout.CENTER);
         add(bottom, BorderLayout.SOUTH);
     }
@@ -189,6 +193,33 @@ public class MainForceLimitsPanel extends JPanel {
         config.riskProfitReliefMax = doubleValue(spReliefMax);
         config.riskProfitReliefSlope = doubleValue(spReliefSlope);
         return config;
+    }
+
+    public void setConfig(MainForceLimitConfig config) {
+        if (config == null) return;
+        spAccMin.setValue(config.accumulateMinTicks); spAccMax.setValue(config.accumulateMaxTicks);
+        spMkMin.setValue(config.markupMinTicks); spMkMax.setValue(config.markupMaxTicks);
+        spDistMin.setValue(config.distributeMinTicks); spDistMax.setValue(config.distributeMaxTicks);
+        spWashMin.setValue(config.washMinTicks); spWashMax.setValue(config.washMaxTicks);
+        spRepl.setValue(config.replaceIntervalTicks); spMgmt.setValue(config.orderManagementIntervalTicks);
+        spDevIdle.setValue(config.maxDeviationIdle); spDevAcc.setValue(config.maxDeviationAccumulate);
+        spDevMk.setValue(config.maxDeviationMarkup); spDevDist.setValue(config.maxDeviationDistribute); spDevWash.setValue(config.maxDeviationWash);
+        spAgeIdle.setValue(toSeconds(config.maxAgeIdleMs)); spAgeAcc.setValue(toSeconds(config.maxAgeAccumulateMs));
+        spAgeMk.setValue(toSeconds(config.maxAgeMarkupMs)); spAgeDist.setValue(toSeconds(config.maxAgeDistributeMs)); spAgeWash.setValue(toSeconds(config.maxAgeWashMs));
+        spMkBuyBelow.setValue(config.markupCancelBuyBelowRatio); spMkSellAbove.setValue(config.markupCancelSellAboveRatio);
+        spDistSellAbove.setValue(config.distributeCancelSellAboveRatio); spWashBuyBelow.setValue(config.washCancelBuyBelowRatio); spWashSellAbove.setValue(config.washCancelSellAboveRatio);
+        spRwExp.setValue(config.riskExposureWeight); spRwU.setValue(config.riskUnrealizedWeight); spRwDd.setValue(config.riskDrawdownWeight);
+        spRwVol.setValue(config.riskVolatilityWeight); spRwTr.setValue(config.riskTrendWeight);
+        spFullU.setValue(config.riskUnrealizedLossFull); spFullDd.setValue(config.riskDrawdownFull);
+        spFullVol.setValue(config.riskVolatilityFull); spFullTr.setValue(config.riskTrendDownFull);
+        spReliefMax.setValue(config.riskProfitReliefMax); spReliefSlope.setValue(config.riskProfitReliefSlope);
+    }
+
+    private static final class JTextAreaHelp extends javax.swing.JTextArea {
+        JTextAreaHelp(String text) {
+            super(text, 3, 80); setEditable(false); setLineWrap(true); setWrapStyleWord(true);
+            setBorder(javax.swing.BorderFactory.createEmptyBorder(4, 4, 8, 4));
+        }
     }
 
     public static MainForceLimitConfig defaultConfig() {

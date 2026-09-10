@@ -50,6 +50,24 @@ public class RetailInvestorAI implements Trader {
 
     // 訂單管理相關
     private final OrderAgeTracker orderAges;
+    private final java.util.Map<String, Integer> botOrderTicks = new java.util.HashMap<>();
+    private volatile String botExecutionStatus = "尚未決策";
+    public String getBotExecutionStatus() { return botExecutionStatus; }
+
+    public void maintainBotOrders(int tick, int lifetime) {
+        if (orderBook == null) return;
+        List<Order> own = new ArrayList<>();
+        own.addAll(orderBook.getBuyOrders().stream().filter(o -> o.getTrader() == this).toList());
+        own.addAll(orderBook.getSellOrders().stream().filter(o -> o.getTrader() == this).toList());
+        botOrderTicks.keySet().retainAll(own.stream().map(Order::getId).collect(Collectors.toSet()));
+        for (Order order : own) {
+            int created = botOrderTicks.computeIfAbsent(order.getId(), id -> tick);
+            if (tick - created >= lifetime && orderBook.cancelOrder(order.getId())) {
+                botOrderTicks.remove(order.getId());
+                orderAges.remove(order.getId());
+            }
+        }
+    }
     private int orderCancelCounter = 0;
     private static final int ORDER_CANCEL_INTERVAL = 30; // 每30個決策週期檢查一次
     private static final long MAX_ORDER_AGE_MS = 180000; // 3分鐘
@@ -187,6 +205,8 @@ public class RetailInvestorAI implements Trader {
     public String getTraderType() {
         return "RETAIL_INVESTOR";
     }
+
+    @Override public String getDisplayName() { return "散戶（" + traderID + "）"; }
 
     @Override
     public void updateAfterTransaction(String type, int volume, double price) {
@@ -1237,6 +1257,7 @@ public class RetailInvestorAI implements Trader {
             refreshOwnOrders();
             return true;
         }
+        botExecutionStatus = decision.reason();
         if (decision.action() == BotDecision.Action.HOLD || decision.confidence() < 0.20) return true;
 
         OrderSide side = decision.action() == BotDecision.Action.BUY ? OrderSide.BUY : OrderSide.SELL;
@@ -1247,8 +1268,13 @@ public class RetailInvestorAI implements Trader {
             quantity = Math.min(quantity, maxBotBuyQuantityWithinHardLimit(snapshot, decision));
         } else {
             quantity = (int) Math.floor(account.getStockInventory() * decision.quantityRatio());
+            if (decision.quantityRatio() > 0 && account.getStockInventory() > 0)
+                quantity = Math.max(1, quantity);
         }
-        if (quantity <= 0) return true;
+        if (quantity <= 0) {
+            botExecutionStatus = "無可下單數量（可用資金／持股／部位限制）";
+            return true;
+        }
 
         OrderIntent intent;
         if (decision.orderType() == OrderType.MARKET) {
@@ -1268,7 +1294,11 @@ public class RetailInvestorAI implements Trader {
         var result = executeIntent(orderBook, intent);
         if (result.accepted() && decision.orderType() == OrderType.LIMIT && result.submission() != null) {
             trackOrderCreation(result.submission().orderId());
+            botOrderTicks.put(result.submission().orderId(), snapshot.tick());
         }
+        botExecutionStatus = result.accepted()
+                ? decision.action() + " " + quantity + "股：" + decision.reason()
+                : "委託未接受：" + result.failureReason();
         return result.accepted();
     }
 

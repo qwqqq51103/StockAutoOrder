@@ -10,11 +10,18 @@ public record RetailBotConfig(
         double trendEntry,
         double macdHistogramEntry,
         int minTradeWaitTicks,
-        int lossCooldownPerLoss) {
+        int lossCooldownPerLoss, RetailActivityConfig activity) {
+
+    public RetailBotConfig(LogicMode mode, double risk, double spread, double buyRsi,
+            double sellRsi, double trend, double macd, int wait, int loss) {
+        this(mode, risk, spread, buyRsi, sellRsi, trend, macd, wait, loss,
+                RetailActivityConfig.defaults());
+    }
 
     public enum LogicMode { MIXED, TREND_FOLLOW, MEAN_REVERT, CONSERVATIVE }
 
     public RetailBotConfig {
+        activity = activity == null ? RetailActivityConfig.defaults() : activity;
         logicMode = logicMode == null ? LogicMode.MIXED : logicMode;
         riskPerTrade = clamp(riskPerTrade, 0.001, 0.15, 0.03);
         spreadLimitRatio = clamp(spreadLimitRatio, 0.0, 0.05, 0.008);

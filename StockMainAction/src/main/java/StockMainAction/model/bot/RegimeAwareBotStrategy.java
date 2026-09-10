@@ -22,4 +22,7 @@ public final class RegimeAwareBotStrategy implements BotStrategy {
     @Override
     public void configure(RetailBotConfig config) { delegate.configure(config); }
     public String status() { return delegate.status(); }
+    @Override public void configureEvent(StockMainAction.model.game.MarketEventDefinition.Effect effect) { delegate.configureEvent(effect); }
+    @Override
+    public boolean canTakeOpportunity(MarketSnapshot snapshot) { return delegate.canTakeOpportunity(snapshot); }
 }

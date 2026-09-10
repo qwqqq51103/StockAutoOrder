@@ -20,6 +20,10 @@ import java.io.StringWriter;
 public class MarketBehavior implements Trader {
 
     private final Random random;
+    private String displayName = "做市商";
+    void setDisplayName(String name) { displayName = java.util.Objects.requireNonNull(name); }
+    @Override public String getDisplayName() { return displayName; }
+    private final java.time.Clock clock;
     private double marketTrend = 0.0;    // 市場趨勢，正值表示牛市，負值表示熊市
     private double longTermMeanPrice;    // 長期平均價格
     private int timeStep = 0;           // 時間步長，用於模擬時間因素
@@ -58,6 +62,12 @@ public class MarketBehavior implements Trader {
 
     public MarketBehavior(double initialPrice, double initialFunds, int initialStocks,
             StockMarketModel model, OrderBook orderBook, Random random) {
+        this(initialPrice, initialFunds, initialStocks, model, orderBook, random, java.time.Clock.systemUTC());
+    }
+
+    public MarketBehavior(double initialPrice, double initialFunds, int initialStocks,
+            StockMarketModel model, OrderBook orderBook, Random random, java.time.Clock clock) {
+        this.clock = java.util.Objects.requireNonNull(clock, "clock");
         this.longTermMeanPrice = initialPrice;
         this.account = new UserAccount(initialFunds, initialStocks);
         this.model = model;
@@ -289,11 +299,14 @@ public class MarketBehavior implements Trader {
             ), "MARKET_BEHAVIOR");
 
             // 修改：添加主動交易防抖機制，避免在短時間內多次下單
-            long currentTime = System.currentTimeMillis();
+            long currentTime = clock.millis();
             boolean shouldPlaceOrder = true;
+            var event = model.getEventEffect(StockMainAction.model.game.MarketEventDefinition.Role.MARKET_MAKER, getDisplayName());
+            var impact = event.impact();
+            if (event.active() && (impact.activity() == 0 || impact.volumeMultiplier() == 0)) shouldPlaceOrder = false;
 
             // 如果距離上次下單時間太短，不進行交易
-            if (currentTime - lastOrderTime < ORDER_COOLDOWN_MS) {
+            if (currentTime - lastOrderTime < ORDER_COOLDOWN_MS / Math.max(0.01, impact.activity())) {
                 shouldPlaceOrder = false;
                 logger.debug(String.format(
                         "交易防抖：距上次下單時間過短(%d ms)，跳過此次下單",
@@ -319,6 +332,7 @@ public class MarketBehavior implements Trader {
                     ? (bestAsk - bestBid) / mid : 0.01;
 
             double makerOffset = Math.max(0.001, Math.min(0.02, 0.25 * spreadRatio + 0.3 * Math.abs(volatility)));
+            if (event.active()) makerOffset *= impact.spreadMultiplier() / (1 + impact.aggression() * 0.5);
 
             // 只有在通過防抖檢查後才執行下單操作
             if (shouldPlaceOrder) {
@@ -328,11 +342,20 @@ public class MarketBehavior implements Trader {
                 double buyPrice = orderBook.adjustPriceToUnit(rawBuyPrice);
                 double sellPrice = orderBook.adjustPriceToUnit(rawSellPrice);
 
-                if (bestBid > 0) buyPrice = Math.min(buyPrice, bestBid);
-                if (bestAsk > 0) sellPrice = Math.max(sellPrice, bestAsk);
+                if (!event.active()) {
+                    if (bestBid > 0) buyPrice = Math.min(buyPrice, bestBid);
+                    if (bestAsk > 0) sellPrice = Math.max(sellPrice, bestAsk);
+                } else {
+                    if (bestAsk > 0) buyPrice = Math.min(buyPrice, orderBook.adjustPriceToUnit(bestAsk - orderBook.getTickSize(bestAsk)));
+                    if (bestBid > 0) sellPrice = Math.max(sellPrice, orderBook.adjustPriceToUnit(bestBid + orderBook.getTickSize(bestBid)));
+                }
 
                 double buyBias = sentimentScore >= bullishThreshold ? 1.5 : (sentimentScore <= bearishThreshold ? 0.5 : 1.0);
                 double sellBias = sentimentScore <= bearishThreshold ? 1.5 : (sentimentScore >= bullishThreshold ? 0.5 : 1.0);
+                if (event.active()) {
+                    buyBias *= (1 + impact.direction()) * impact.volumeMultiplier();
+                    sellBias *= (1 - impact.direction()) * impact.volumeMultiplier();
+                }
 
                 int maxBuyVolume = (int) Math.floor(account.getAvailableFunds() / Math.max(0.01, buyPrice));
                 int maxSellVolume = account.getStockInventory();

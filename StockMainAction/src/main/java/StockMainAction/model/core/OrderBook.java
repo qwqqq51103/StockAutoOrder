@@ -812,6 +812,7 @@ public class OrderBook implements AutoCloseable {
                 transaction = new Transaction(id, trade.buy(), trade.sell(),
                         trade.price(), trade.volume(), clock.millis(), clock);
             }
+            transaction.captureParticipants(trade.buy(), trade.sell());
             transaction.setMatchingMode(matchingMode.toString());
             transaction.setBuyerInitiated(trade.buyerInitiated());
             model.addTransaction(transaction);

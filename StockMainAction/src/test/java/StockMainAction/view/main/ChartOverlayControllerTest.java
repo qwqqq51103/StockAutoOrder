@@ -10,13 +10,13 @@ import static org.junit.Assert.assertTrue;
 
 public class ChartOverlayControllerTest {
     @Test
-    public void smaAtUsesAvailableTrailingCloses() {
+    public void smaAtRequiresFullKBarPeriod() {
         OHLCSeries series = new OHLCSeries("K");
         KlineOhlcAggregator.applyTick(series, 10.0, 1_000L, -1, 10);
         KlineOhlcAggregator.applyTick(series, 20.0, 2_000L, -1, 10);
         KlineOhlcAggregator.applyTick(series, 30.0, 3_000L, -1, 10);
 
-        assertEquals(10.0, ChartOverlayController.smaAt(series, 5, 0), 0.001);
+        assertTrue(Double.isNaN(ChartOverlayController.smaAt(series, 5, 0)));
         assertEquals(25.0, ChartOverlayController.smaAt(series, 2, 2), 0.001);
     }
 
@@ -24,6 +24,14 @@ public class ChartOverlayControllerTest {
     public void emaUsesPreviousEmaAndPeriodMultiplier() {
         assertEquals(11.0, ChartOverlayController.ema(12.0, 10.0, 3), 0.001);
         assertEquals(12.0, ChartOverlayController.ema(12.0, Double.NaN, 3), 0.001);
+    }
+
+    @Test
+    public void ma240UsesExactlyTheLatest240KBars() {
+        OHLCSeries series = new OHLCSeries("K240");
+        for (int i = 1; i <= 241; i++) KlineOhlcAggregator.applyTick(series, i, i * 1_000L, -1, 600);
+        assertEquals(120.5, ChartOverlayController.smaAt(series, 240, 239), .0001);
+        assertEquals(121.5, ChartOverlayController.smaAt(series, 240, 240), .0001);
     }
 
     @Test

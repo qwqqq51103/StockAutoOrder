@@ -12,7 +12,6 @@ import StockMainAction.model.game.GameMode;
 import StockMainAction.model.game.GameSettings;
 import StockMainAction.model.game.RiskOrder;
 import StockMainAction.model.game.RiskOrderManager;
-import StockMainAction.model.game.ScenarioEventEngine;
 import StockMainAction.model.game.SimulationSpeed;
 import StockMainAction.view.ControlView;
 import StockMainAction.view.components.PriceAlertPanel;
@@ -67,7 +66,7 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
     private final PersonalTradeCoordinator tradeCoordinator;
     private final MarketInterventionService interventionService;
     private final CompetitionTracker competitionTracker;
-    private final ScenarioEventEngine scenarioEventEngine;
+    private String lastDisplayedMarketEvent = "";
     private final RiskOrderManager riskOrderManager;
     private GameSettings gameSettings;
     private volatile List<CompetitionStanding> latestStandings = List.of();
@@ -100,7 +99,6 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
         this.tradeCoordinator = new PersonalTradeCoordinator(model);
         this.interventionService = new MarketInterventionService(model);
         this.competitionTracker = new CompetitionTracker();
-        this.scenarioEventEngine = new ScenarioEventEngine(this.gameSettings.getSeed());
         this.riskOrderManager = new RiskOrderManager();
         this.controlView.setPerformanceModeListener(this.mainView::applyPerfMode);
 
@@ -406,46 +404,18 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
 
     private void maybeTriggerScenarioEvent() {
         GameDashboardPanel panel = controlView.getGameDashboardPanel();
-        if (panel == null || gameSettings.getMode() == GameMode.SANDBOX) {
-            return;
-        }
-        ScenarioEventEngine.ScenarioEvent event = scenarioEventEngine.nextEvent(model.getTimeStep());
-        if (event != null) {
-            applyScenarioEvent(event);
-            String text = "事件：" + event.displayText();
-            latestScenarioEventText = event.displayText();
-            panel.appendEvent(text);
+        var engine = model.getMarketEvents();
+        latestScenarioEventText = engine.status();
+        var history = engine.history();
+        String text = history.isEmpty() ? "" : history.get(history.size() - 1);
+        if (!text.isEmpty() && !text.equals(lastDisplayedMarketEvent)) {
+            lastDisplayedMarketEvent = text;
+            if (panel != null) panel.appendEvent(text);
             mainView.appendToInfoArea(text);
-            syncMainGameHeader();
         }
+        syncMainGameHeader();
     }
 
-    private void applyScenarioEvent(ScenarioEventEngine.ScenarioEvent event) {
-        switch (event.bias()) {
-            case BULLISH -> {
-                model.setEventParams(60, 3, 60, "新聞");
-                model.setRetailStrategyConfig(new StockMarketModel.RetailStrategyConfig(
-                        StockMarketModel.RetailLogicModel.TREND_FOLLOW,
-                        0.04, 6.0, 0.008, 32.0, 72.0, 0.18, 0.02, 2, 8));
-            }
-            case BEARISH -> {
-                model.setEventParams(60, 3, 70, "財報");
-                model.setRetailStrategyConfig(new StockMarketModel.RetailStrategyConfig(
-                        StockMarketModel.RetailLogicModel.CONSERVATIVE,
-                        0.02, 3.0, 0.006, 28.0, 68.0, 0.24, 0.025, 5, 15));
-            }
-            case VOLATILE -> {
-                model.setEventParams(45, 2, 68, "新聞");
-                model.setRetailStrategyConfig(new StockMarketModel.RetailStrategyConfig(
-                        StockMarketModel.RetailLogicModel.MIXED,
-                        0.025, 9.0, 0.010, 30.0, 70.0, 0.20, 0.02, 3, 12));
-            }
-            case NEUTRAL -> {
-                model.setEventParams(80, 4, 65, "一般");
-                model.setRetailStrategyConfig(StockMarketModel.RetailStrategyConfig.defaults());
-            }
-        }
-    }
 
     /**
      * 初始化按鈕動作
@@ -532,6 +502,7 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
     }
 
     private void forwardTransactionToTape(Transaction transaction) {
+        mainView.recordInOutTransaction(transaction);
         try {
             OrderBook orderBook = model.getOrderBook();
             double bestBid = transaction.getPrice();

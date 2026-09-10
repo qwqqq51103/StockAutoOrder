@@ -25,10 +25,15 @@ public class AdaptiveBotStrategy implements BotStrategy {
     private int previousStocks;
     private double peakEquity;
     private int cooldownUntilTick;
+    private int riskPauseStarted = -1;
     private int lastInventoryChangeTick;
     private boolean inventoryObserved;
     private double referencePrice = Double.NaN;
     private String status = "尚未決策";
+    private volatile StockMainAction.model.game.MarketEventDefinition.Effect eventEffect = StockMainAction.model.game.MarketEventDefinition.Effect.none();
+    @Override public void configureEvent(StockMainAction.model.game.MarketEventDefinition.Effect effect) {
+        eventEffect = effect == null ? StockMainAction.model.game.MarketEventDefinition.Effect.none() : effect;
+    }
 
     public AdaptiveBotStrategy() { this(BotPersonality.BALANCED, true); }
     public AdaptiveBotStrategy(BotPersonality personality) { this(personality, true); }
@@ -65,10 +70,27 @@ public class AdaptiveBotStrategy implements BotStrategy {
         StrategyArm arm = chooseArm(features.regime(), armScores);
         updateReferencePrice(snapshot.price());
 
+        RetailActivityConfig activity = config.activity();
+        double observedDrawdown = peakEquity > 0 ? 1 - snapshot.equity() / peakEquity : 0;
+        if (observedDrawdown >= 0.12 && riskPauseStarted < 0) riskPauseStarted = snapshot.tick();
+        if (riskPauseStarted >= 0 && snapshot.totalStocks() == 0 && snapshot.openOrderCount() == 0) {
+            int remaining = activity.recoveryTicks() - (snapshot.tick() - riskPauseStarted);
+            if (remaining > 0) {
+                remember(snapshot, arm, features.regime(), BotDecision.Action.HOLD);
+                status = "回撤休息，剩餘 " + remaining + " ticks";
+                return BotDecision.hold(status);
+            }
+            // Start a new risk episode only after liquidation and a bounded pause.
+            // Account cash, realized losses and competition performance are not reset.
+            peakEquity = snapshot.equity();
+            riskPauseStarted = -1;
+            cooldownUntilTick = snapshot.tick();
+        }
+
         if (snapshot.tick() < cooldownUntilTick) {
             remember(snapshot, arm, features.regime(), BotDecision.Action.HOLD);
-            status = personality.name() + "/" + features.regime().displayName() + "/冷卻";
-            return BotDecision.hold("風控冷卻中");
+            status = "風控冷卻，剩餘 " + (cooldownUntilTick - snapshot.tick()) + " ticks";
+            return BotDecision.hold(status);
         }
 
         double drawdown = peakEquity > 0.0 ? Math.max(0.0, (peakEquity - snapshot.equity()) / peakEquity) : 0.0;
@@ -79,10 +101,11 @@ public class AdaptiveBotStrategy implements BotStrategy {
         RetailBotConfig settings = config;
         double adjustedScore = applyLogicSettings(
                 clamp(armScores.get(arm) + valueAdjustment, -1.0, 1.0), snapshot, settings);
+        if (eventEffect.active()) adjustedScore = clamp(adjustedScore + eventEffect.impact().direction() * 0.8, -1, 1);
         BotRiskManager.RiskPlan risk = riskManager.plan(adjustedScore, snapshot, features,
                 personality, drawdown, holdingTicks, settings);
         boolean opportunityOrder = false;
-        if (aggressiveOpportunity && !risk.defensive() && drawdown < 0.08
+        if (aggressiveOpportunity && !eventEffect.active() && !risk.defensive() && drawdown < 0.08
                 && snapshot.positionRatio() < BotRiskManager.SOFT_POSITION_LIMIT_RATIO) {
             BotRiskManager.RiskPlan opportunity = opportunityPlan(snapshot, features, adjustedScore);
             if (opportunity.action() != BotDecision.Action.HOLD) {
@@ -90,21 +113,74 @@ public class AdaptiveBotStrategy implements BotStrategy {
                 opportunityOrder = true;
             }
         }
+        risk = applyEventRisk(risk, snapshot, drawdown);
         BotDecision decision = orderPlanner.build(risk, snapshot, features, arm);
         if (decision.action() != BotDecision.Action.HOLD) {
             int baseCooldown = Math.max(settings.minTradeWaitTicks(),
                     features.regime() == MarketRegime.HIGH_VOLATILITY ? 4 : 2);
             int lossUnits = (int) Math.floor(drawdown / 0.01);
-            cooldownUntilTick = snapshot.tick() + baseCooldown
-                    + lossUnits * settings.lossCooldownPerLoss();
+            cooldownUntilTick = snapshot.tick() + Math.max(settings.minTradeWaitTicks(),
+                    Math.min(activity.maxCooldownTicks(),
+                            baseCooldown + lossUnits * settings.lossCooldownPerLoss()));
+            if (eventEffect.active() && eventEffect.impact().activity() > 0) {
+                int wait = cooldownUntilTick - snapshot.tick();
+                cooldownUntilTick = snapshot.tick() + Math.max(settings.minTradeWaitTicks(),
+                        (int)Math.ceil(wait / eventEffect.impact().activity()));
+            }
         }
         remember(snapshot, arm, features.regime(), decision.action());
         status = personality.name() + "/" + features.regime().displayName() + "/" + arm.displayName()
-                + (opportunityOrder ? "/機會單" : "");
+                + "/" + decision.reason();
         return decision;
     }
 
     public synchronized String status() { return status; }
+
+    private BotRiskManager.RiskPlan applyEventRisk(BotRiskManager.RiskPlan base, MarketSnapshot s, double drawdown) {
+        var effect = eventEffect;
+        if (!effect.active() || base.defensive()) return base;
+        var impact = effect.impact();
+        if (impact.activity() == 0 || impact.volumeMultiplier() == 0)
+            return BotRiskManager.RiskPlan.hold(effect.label() + "：暫緩新交易（停損仍有效）");
+        double direction = impact.direction();
+        boolean liquid = s.bestBid() > 0 && s.bestAsk() > 0 && s.spreadRatio() <= 0.02;
+        if (s.openOrderCount() == 0 && liquid && activityRandom.nextDouble() < Math.min(1, Math.abs(direction) * impact.activity())) {
+            if (direction < -0.1 && s.availableStocks() > 0)
+                return new BotRiskManager.RiskPlan(BotDecision.Action.SELL,
+                        clamp((0.04 + Math.abs(direction)*0.08)*impact.volumeMultiplier(), 0.01, 0.25),
+                        0.8, false, activityRandom.nextDouble() < impact.aggression(), effect.label() + "：事件減碼");
+            if (direction > 0.1 && drawdown < 0.08 && s.positionRatio() < BotRiskManager.MAX_TARGET_POSITION_RATIO
+                    && (config.spreadLimitRatio() == 0 || s.spreadRatio() <= config.spreadLimitRatio())) {
+                double gap = (BotRiskManager.MAX_TARGET_POSITION_RATIO - s.positionRatio()) / Math.max(0.05, 1-s.positionRatio());
+                double amount = Math.min(config.riskPerTrade(), Math.min(gap, 0.004*impact.volumeMultiplier()*(1+direction)));
+                return new BotRiskManager.RiskPlan(BotDecision.Action.BUY, amount, 0.8, false,
+                        activityRandom.nextDouble() < impact.aggression(), effect.label() + "：事件建倉");
+            }
+        }
+        if (direction < -0.1 && base.action() == BotDecision.Action.BUY)
+            return BotRiskManager.RiskPlan.hold(effect.label() + "：利空抑制加碼");
+        if (base.action() == BotDecision.Action.HOLD) return base;
+        double size = Math.min(base.action() == BotDecision.Action.BUY ? config.riskPerTrade() : 0.25,
+                base.quantityRatio() * impact.volumeMultiplier());
+        return new BotRiskManager.RiskPlan(base.action(), size, base.confidence(), false,
+                base.aggressive() || activityRandom.nextDouble() < impact.aggression(), effect.label() + "：" + base.reason());
+    }
+
+    @Override
+    public synchronized boolean canTakeOpportunity(MarketSnapshot s) {
+        if (eventEffect.active() || s == null || !Double.isFinite(s.price()) || s.price() <= 0 || s.equity() <= 0
+                || s.tick() < 20 || s.tick() < cooldownUntilTick || riskPauseStarted >= 0
+                || s.openOrderCount() != 0 || s.bestBid() <= 0 || s.bestAsk() <= 0
+                || (long) s.bidVolume() + s.askVolume() < 20
+                || s.spreadRatio() > 0.02
+                || (config.spreadLimitRatio() > 0 && s.spreadRatio() > config.spreadLimitRatio())
+                || s.positionRatio() >= BotRiskManager.SOFT_POSITION_LIMIT_RATIO) return false;
+        double drawdown = peakEquity > 0 ? 1 - s.equity() / peakEquity : 0;
+        // Leave a stopped-out account to its defensive decision, never an extra random order.
+        double stopDistance = clamp(0.018 + s.volatility() / s.price() * 1.8, 0.018, 0.065);
+        return drawdown < 0.08 && (s.totalStocks() == 0 || s.unrealizedReturn() >= -stopDistance)
+                && (s.availableStocks() > 0 || s.availableFunds() >= s.bestAsk());
+    }
 
     public synchronized double learnedValue(MarketRegime regime, StrategyArm arm) {
         return bandit.get(regime).get(arm).value;
@@ -181,7 +257,8 @@ public class AdaptiveBotStrategy implements BotStrategy {
     private BotRiskManager.RiskPlan opportunityPlan(MarketSnapshot snapshot,
             BotMarketFeatures features, double score) {
         if (snapshot.tick() < 20 || snapshot.openOrderCount() > 0
-                || features.regime() == MarketRegime.ILLIQUID) {
+                || features.regime() == MarketRegime.ILLIQUID
+                || (config.spreadLimitRatio() > 0 && snapshot.spreadRatio() > config.spreadLimitRatio())) {
             return BotRiskManager.RiskPlan.hold();
         }
         double inventoryPressure = clamp(
@@ -189,11 +266,13 @@ public class AdaptiveBotStrategy implements BotStrategy {
         double buyProbability = clamp(0.50 + score * 0.18 - (inventoryPressure - 1.0) * 0.18,
                 0.15, 0.75);
         boolean buy = snapshot.totalStocks() <= 0 || activityRandom.nextDouble() < buyProbability;
-        boolean large = activityRandom.nextDouble() < 0.22;
+        RetailActivityConfig activity = config.activity();
+        boolean large = activityRandom.nextDouble() < activity.largeOrderProbability();
         double ratio;
         if (buy) {
             ratio = large
-                    ? 0.005 + activityRandom.nextDouble() * 0.010
+                    ? activity.largeBuyMin() + activityRandom.nextDouble()
+                            * (activity.largeBuyMax() - activity.largeBuyMin())
                     : 0.00025 + activityRandom.nextDouble() * 0.00075;
         } else {
             ratio = large

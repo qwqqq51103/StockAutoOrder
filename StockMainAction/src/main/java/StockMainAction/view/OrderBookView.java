@@ -45,14 +45,12 @@ public class OrderBookView {
     private JComboBox<String> cbMode; // 事件模式
     private JLabel lbSignal;      // 信號顯示
     private JLabel lbWallHint;    // 牆面提示
+    private final StockMainAction.view.main.InOutTradeWindow tradeWindow = new StockMainAction.view.main.InOutTradeWindow();
     
     // 回呼：內外盤更新（提供給 MainView 簡易串接）
     public interface InOutUpdateListener { void onUpdate(long inVol, long outVol, int inPct); }
-    public interface TapeListener { void onTrade(boolean buyerInitiated, double price, int volume, double bestBid, double bestAsk); }
     private InOutUpdateListener inOutListener;
-    private TapeListener tapeListener;
     public void setInOutListener(InOutUpdateListener l){ this.inOutListener = l; }
-    public void setTapeListener(TapeListener l){ this.tapeListener = l; }
 
     /**
      * 構造函數
@@ -111,13 +109,14 @@ public class OrderBookView {
         // [FIX] 表格保留在自己的 scrollPane 內，container 再包一層 outerScrollPane
         container.add(scrollPane, BorderLayout.CENTER);
 
-        // [UI] 內外盤比例（買量=內盤、賣量=外盤 的概念，可依你定義調整）
+        // 內盤＝賣方主動成交量；外盤＝買方主動成交量。
         JPanel bottomPanel = new JPanel(new BorderLayout());
         bottomPanel.setBorder(new EmptyBorder(6, 8, 6, 8));
         // 控制列：窗口/連續窗/門檻/事件模式
         JPanel ctrl = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 2));
-        ctrl.add(new JLabel("窗口"));
+        ctrl.add(new JLabel("成交窗口（筆）"));
         spWindow = new JSpinner(new SpinnerNumberModel(60, 10, 600, 10));
+        spWindow.setToolTipText("最近 N 筆實際成交，以成交量加權；不包含未成交五檔委託。");
         ctrl.add(spWindow);
         ctrl.add(new JLabel("連續窗"));
         spCons = new JSpinner(new SpinnerNumberModel(3, 1, 20, 1));
@@ -198,14 +197,12 @@ public class OrderBookView {
         }
     }
 
-    // === 累積Delta(外-內) ===
+    // === 成交窗口量差（外-內）；窗口快照不可重複累加 ===
     private static class CumulativeDeltaPanel extends JPanel {
         private final java.util.Deque<Integer> points = new java.util.ArrayDeque<>();
         private int window = 60; // 最近60個點
-        private int cum = 0;
         public void pushDelta(int delta) {
-            cum += delta;
-            points.addLast(cum);
+            points.addLast(delta);
             while (points.size() > window) { points.removeFirst(); }
             repaint();
         }
@@ -306,7 +303,7 @@ public class OrderBookView {
 
         // 使用修改後的數據更新訂單簿表格
         orderBookTable.updateData(updatedData);
-        updateInOutRatio(); // [UX]
+        // Five-level quote changes must not alter executed inner/outer volume or signals.
         updateWallHint(updatedData); // [UI]
         scheduleLocalFlush(); // [CHART]
     }
@@ -319,35 +316,23 @@ public class OrderBookView {
     // [UI] 更新內外盤比例
     private void updateInOutRatio() {
         try {
-            int[] sums = orderBookTable.getBuySellSums();
-            int buy = sums[0];
-            int sell = sums[1];
-            int total = Math.max(1, buy + sell);
-        inOutLabel.setText(String.format("<html>內外盤比例: <span style='color:#2E7D32'>(%,d)</span> | <span style='color:#C62828'>(%,d)</span></html>", buy, sell));
-        ratioBar.setData(buy, sell);
-        int inPct = (int)Math.round(buy*100.0/total);
+        var snapshot = tradeWindow.snapshot((Integer) spWindow.getValue());
+        long inner = snapshot.innerVolume(), outer = snapshot.outerVolume();
+        int inPct = snapshot.innerPercent();
+        int outPct = inner + outer == 0 ? 0 : 100 - inPct;
+        inOutLabel.setText(String.format("<html>成交內外盤：內盤 <span style='color:#2E7D32'>%,d</span> | 外盤 <span style='color:#C62828'>%,d</span></html>", inner, outer));
+        ratioBar.setData(inner, outer);
         ratioSpark.pushRatio(inPct);
-        deltaPanel.pushDelta(sell - buy);
+        deltaPanel.pushDelta((int) Math.max(Integer.MIN_VALUE, Math.min(Integer.MAX_VALUE, outer - inner)));
         // 簡易門檻與事件模式判斷
         int effTh = (Integer)spTh.getValue();
         String mode = (String)cbMode.getSelectedItem();
         if ("新聞".equals(mode)) effTh = Math.min(95, effTh + 5);
         if ("財報".equals(mode)) effTh = Math.min(95, effTh + 10);
-        if ((100 - inPct) > effTh) { lbSignal.setText("偏多"); lbSignal.setForeground(new Color(27,94,32)); }
+        if (outPct > effTh) { lbSignal.setText("偏多"); lbSignal.setForeground(new Color(27,94,32)); }
         else if (inPct > effTh) { lbSignal.setText("偏空"); lbSignal.setForeground(new Color(183,28,28)); }
         else { lbSignal.setText("中性"); lbSignal.setForeground(new Color(97,97,97)); }
-        if (inOutListener != null) inOutListener.onUpdate(buy, sell, inPct);
-        // [SIG] Tick Imbalance/牆面簡易提示（以當前 Top1 比例近似）
-        try {
-            int topBuy = safeTopVolume(0); // row2 col0
-            int topSell = safeTopVolume(4); // row2 col4
-            int tot = Math.max(1, topBuy + topSell);
-            int imb = (int)Math.round(Math.abs(topBuy-topSell)*100.0/tot);
-            if (imb >= 65) {
-                lbSignal.setText((topBuy>topSell?"買":"賣")+"方主動");
-                lbSignal.setForeground(topBuy>topSell? new Color(27,94,32): new Color(183,28,28));
-            }
-        } catch (Exception ignore) { reportUiFailure(ignore); }
+        if (inOutListener != null) inOutListener.onUpdate(inner, outer, inPct);
         } catch (Exception ignore) { reportUiFailure(ignore); }
     }
 
@@ -380,41 +365,24 @@ public class OrderBookView {
         try { return v==null?0:Integer.parseInt(String.valueOf(v)); } catch(Exception e){ return 0; }
     }
 
-    // [FIX] 直接取 model 資料，不再錯誤地嘗試從 scrollPane.getViewport().getView() 轉型
-    private int safeTopVolume(int col) {
-        return orderBookTable.getModelValueAt(2, col);
+    public void recordTransaction(Transaction transaction) {
+        if (!SwingUtilities.isEventDispatchThread()) {
+            SwingUtilities.invokeLater(() -> recordTransaction(transaction));
+            return;
+        }
+        if (tradeWindow.add(transaction)) updateInOutRatio();
     }
 
-    // [UI] 依逐筆成交 + 當下買一/賣一計算內外盤（建議控制器推送最近N筆或T秒資料）
+    // Compatibility snapshot API: prices do not override the committed aggressor direction.
     public void updateInOutRatioByTrades(java.util.List<Transaction> recentTrades, double bestBid, double bestAsk) {
-        if (recentTrades == null || recentTrades.isEmpty()) return;
-        long inVol = 0;  // 內盤量（sell/at bid 或以下）
-        long outVol = 0; // 外盤量（buy/at ask 或以上）
-        for (Transaction t : recentTrades) {
-            try {
-                double p = t.getPrice();
-                int v = t.getVolume();
-                if (p <= bestBid) {
-                    inVol += v;
-                } else if (p >= bestAsk) {
-                    outVol += v;
-                } else {
-                    // 介於最佳價之間：以 aggressor 判定
-                    if (t.isBuyerInitiated()) outVol += v; else inVol += v;
-                }
-                // 對外回報逐筆，讓 MainView 的 Tape 顯示與分析能同步
-                if (tapeListener != null) tapeListener.onTrade(t.isBuyerInitiated(), p, v, bestBid, bestAsk);
-            } catch (Exception ignore) { reportUiFailure(ignore); }
+        if (!SwingUtilities.isEventDispatchThread()) {
+            java.util.List<Transaction> copy = recentTrades == null ? java.util.List.of() : new java.util.ArrayList<>(recentTrades);
+            SwingUtilities.invokeLater(() -> updateInOutRatioByTrades(copy, bestBid, bestAsk));
+            return;
         }
-        long total = Math.max(1, inVol + outVol);
-        int outPct = (int) Math.round(outVol * 100.0 / total);
-        int inPct = 100 - outPct;
-        inOutLabel.setText(String.format("<html>內外盤比例: <span style='color:#2E7D32'>(%,d)</span> | <span style='color:#C62828'>(%,d)</span></html>", inVol, outVol));
-        ratioBar.setData(inVol, outVol);
-        ratioSpark.pushRatio(inPct);
-        deltaPanel.pushDelta((int)(outVol - inVol));
-        if (inOutListener != null) inOutListener.onUpdate(inVol, outVol, inPct);
-
+        tradeWindow.clear();
+        if (recentTrades != null) recentTrades.forEach(tradeWindow::add);
+        updateInOutRatio();
     }
 
     
@@ -449,6 +417,13 @@ public class OrderBookView {
             g2.setColor(border);
             g2.drawRoundRect(x, y, w - padding * 2, barH, 10, 10);
 
+            if (inVol + outVol == 0) {
+                g2.setColor(Color.GRAY);
+                g2.drawString("尚無成交", x + 6, y + barH - 6);
+                g2.dispose();
+                return;
+            }
+
             long total = Math.max(1, inVol + outVol);
             int inW = (int) Math.round((w - padding * 2) * (inVol / (double) total));
             int outW = (w - padding * 2) - inW;
@@ -461,7 +436,7 @@ public class OrderBookView {
 
             // 文字
             int inPct = (int) Math.round(inVol * 100.0 / total);
-            int outPct = 100 - inPct;
+            int outPct = inVol + outVol == 0 ? 0 : 100 - inPct;
             g2.setFont(getFont().deriveFont(Font.BOLD, 12f));
             String left = "內 " + inPct + "%";
             String right = "外 " + outPct + "%";
@@ -488,6 +463,7 @@ public class OrderBookView {
             if ("新聞".equals(mode)) eff = Math.min(95, th + 5);
             if ("財報".equals(mode)) eff = Math.min(95, th + 10);
             if (paramListener != null) paramListener.onParams(window, cons, th, mode, eff);
+            updateInOutRatio();
         } catch (Exception ignore) { reportUiFailure(ignore); }
     }
 

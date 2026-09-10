@@ -64,8 +64,10 @@ public final class BotSignalEngine {
     public Map<StrategyArm, Double> score(MarketSnapshot s, BotMarketFeatures f) {
         EnumMap<StrategyArm, Double> scores = new EnumMap<>(StrategyArm.class);
         double emaTrend = clamp((-f.fastEmaGap() * 18.0) + (-f.slowEmaGap() * 8.0), -1.0, 1.0);
+        double pattern = clamp(s.candlePatternScore(), -1.0, 1.0);
         double trend = clamp(4.0 * f.shortMomentum() + 2.5 * f.mediumMomentum()
-                + 0.35 * s.trend() + 0.20 * emaTrend + finite(s.macdHistogram()) * 0.08, -1.0, 1.0);
+                + 0.35 * s.trend() + 0.20 * emaTrend + finite(s.macdHistogram()) * 0.08
+                + pattern * .18, -1.0, 1.0);
         double rsi = Double.isFinite(s.rsi()) ? clamp((50.0 - s.rsi()) / 30.0, -1.0, 1.0) : 0.0;
         double sma = validPositive(s.sma()) ? clamp((s.sma() - s.price()) / s.sma() * 15.0, -1.0, 1.0) : 0.0;
         double vwap = validPositive(s.vwap()) ? clamp((s.vwap() - s.price()) / s.vwap() * 12.0, -1.0, 1.0) : 0.0;
@@ -73,9 +75,9 @@ public final class BotSignalEngine {
         double breakoutDirection = Math.signum(f.shortMomentum() + f.mediumMomentum());
         double breakout = clamp((Math.abs(f.shortMomentum()) * 8.0
                 + Math.max(0.0, f.volumeRatio() - 1.0) * 0.22
-                + f.trueRangeRatio() * 5.0) * breakoutDirection, -1.0, 1.0);
+                + f.trueRangeRatio() * 5.0) * breakoutDirection + pattern * .28, -1.0, 1.0);
         double liquidity = clamp(0.60 * f.imbalance() + 0.30 * f.imbalanceDelta()
-                + 0.10 * Math.signum(f.shortMomentum()), -1.0, 1.0);
+                + 0.10 * Math.signum(f.shortMomentum()) + pattern * .12, -1.0, 1.0);
         scores.put(StrategyArm.TREND, trend);
         scores.put(StrategyArm.MEAN_REVERSION, meanReversion);
         scores.put(StrategyArm.BREAKOUT, breakout);

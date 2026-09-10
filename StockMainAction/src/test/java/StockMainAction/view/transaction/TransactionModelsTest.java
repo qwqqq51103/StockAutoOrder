@@ -65,7 +65,7 @@ public class TransactionModelsTest {
         assertEquals(Date.class, model.getColumnClass(0));
         assertEquals(new Date(transaction.getTimestamp()), model.getValueAt(0, 0));
         assertEquals("賣方主動", model.getValueAt(0, 2));
-        assertEquals("未知（主動）", model.getValueAt(0, 8));
+        assertEquals("未記錄身分（舊資料）（主動）", model.getValueAt(0, 8));
     }
 
     static Transaction transaction(String id, double price, int volume) {

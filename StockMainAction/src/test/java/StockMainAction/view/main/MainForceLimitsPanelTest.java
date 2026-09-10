@@ -38,6 +38,17 @@ public class MainForceLimitsPanelTest {
     }
 
     @Test
+    public void setConfigSynchronizesTheSingleMainPanel() {
+        MainForceLimitsPanel panel = new MainForceLimitsPanel(MainForceLimitsPanel.defaultConfig(), c -> { }, p -> { });
+        MainForceLimitConfig updated = MainForceLimitsPanel.defaultConfig();
+        updated.accumulateMinTicks = 123;
+        updated.riskExposureWeight = .49;
+        panel.setConfig(updated);
+        assertEquals(123, panel.toConfig().accumulateMinTicks);
+        assertEquals(.49, panel.toConfig().riskExposureWeight, .0001);
+    }
+
+    @Test
     public void presetButtonChangesRiskProfileAndNotifiesName() {
         AtomicReference<String> presetName = new AtomicReference<>();
         MainForceLimitsPanel panel = new MainForceLimitsPanel(MainForceLimitsPanel.defaultConfig(), c -> { }, presetName::set);
