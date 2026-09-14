@@ -15,25 +15,29 @@ public final class CompetitionTracker {
         List<Unranked> values = new ArrayList<>();
         if (snapshots == null) return List.of();
         for (TraderSnapshot snapshot : snapshots) {
-            String id = snapshot.traderType;
+            String key = hasText(snapshot.agentId) ? snapshot.agentId : snapshot.traderType;
+            String displayId = hasText(snapshot.publicDisplayName)
+                    ? snapshot.publicDisplayName : snapshot.traderType;
+            if (key == null) key = "";
             double assets = Math.max(0.0, snapshot.totalAssets);
-            double peak = Math.max(assets, peaks.getOrDefault(id, assets));
-            peaks.put(id, peak);
+            double peak = Math.max(assets, peaks.getOrDefault(key, assets));
+            peaks.put(key, peak);
             double drawdown = peak <= 0.0 ? 0.0 : Math.max(0.0, (peak - assets) / peak * 100.0);
-            double maxDrawdown = Math.max(drawdown, maxDrawdowns.getOrDefault(id, 0.0));
-            maxDrawdowns.put(id, maxDrawdown);
+            double maxDrawdown = Math.max(drawdown, maxDrawdowns.getOrDefault(key, 0.0));
+            maxDrawdowns.put(key, maxDrawdown);
             double score = snapshot.profitPct - maxDrawdown * 0.60;
-            boolean human = "個人".equals(snapshot.role) || "PERSONAL".equalsIgnoreCase(id);
+            boolean human = "個人".equals(snapshot.role)
+                    || "PERSONAL".equalsIgnoreCase(snapshot.traderType);
             String intelligence = human ? "玩家" : (snapshot.extra == null || snapshot.extra.isBlank()
                     ? "本機策略" : snapshot.extra);
-            values.add(new Unranked(id, snapshot.role, intelligence, assets,
+            values.add(new Unranked(key, displayId, snapshot.role, intelligence, assets,
                     snapshot.profitPct, maxDrawdown, score, human));
         }
         values.sort((a, b) -> Double.compare(b.score, a.score));
         List<CompetitionStanding> standings = new ArrayList<>(values.size());
         for (int i = 0; i < values.size(); i++) {
             Unranked v = values.get(i);
-            standings.add(new CompetitionStanding(i + 1, v.id, v.role, v.intelligence,
+            standings.add(new CompetitionStanding(i + 1, v.displayId, v.role, v.intelligence,
                     v.assets, v.returnPct, v.maxDrawdown, v.score, v.human));
         }
         return List.copyOf(standings);
@@ -44,6 +48,10 @@ public final class CompetitionTracker {
         maxDrawdowns.clear();
     }
 
-    private record Unranked(String id, String role, String intelligence, double assets,
+    private record Unranked(String key, String displayId, String role, String intelligence, double assets,
             double returnPct, double maxDrawdown, double score, boolean human) { }
+
+    private static boolean hasText(String value) {
+        return value != null && !value.isBlank();
+    }
 }

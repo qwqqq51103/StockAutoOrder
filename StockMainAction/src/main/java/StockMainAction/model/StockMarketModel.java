@@ -2,6 +2,29 @@ package StockMainAction.model;
 import StockMainAction.model.core.Trader;
 
 import StockMainAction.controller.TechnicalIndicatorsCalculator;
+import StockMainAction.model.agent.ActorIdentityResolver;
+import StockMainAction.model.agent.AgentIdentity;
+import StockMainAction.model.agent.ImportantActorBinder;
+import StockMainAction.model.agent.ImportantActorRegistry;
+import StockMainAction.model.agent.KevinGoalCoordinator;
+import StockMainAction.model.agent.KevinCadenceProfile;
+import StockMainAction.model.agent.KevinGoalDiagnosticsSnapshot;
+import StockMainAction.model.agent.KevinGoalStrategyMode;
+import StockMainAction.model.agent.LaoWangRuntime;
+import StockMainAction.model.agent.LaoWangRuntimeMode;
+import StockMainAction.model.agent.LaoWangRuntimeSupport;
+import StockMainAction.model.agent.GoalShadowDiagnosticsSnapshot;
+import StockMainAction.model.agent.LaoWangGoalAwareDiagnosticsSnapshot;
+import StockMainAction.model.agent.NamedAgentAdapter;
+import StockMainAction.model.agent.NamedAgentRuntime;
+import StockMainAction.model.agent.TransactionAttribution;
+import StockMainAction.model.agent.TransactionAttributionIndex;
+import StockMainAction.model.agent.ActorObservationAdapter;
+import StockMainAction.model.agent.OwnerOpenOrderDiagnostic;
+import StockMainAction.model.belief.ActorObservation;
+import StockMainAction.model.belief.BeliefDiagnosticSnapshot;
+import StockMainAction.model.belief.BeliefRuntimeMode;
+import StockMainAction.model.belief.BeliefView;
 import StockMainAction.model.core.MatchingMode;
 import StockMainAction.model.core.Order;
 import StockMainAction.model.core.OrderBook;
@@ -20,6 +43,8 @@ import StockMainAction.model.bot.RegimeAwareBotStrategy;
 import StockMainAction.model.bot.RetailBotConfig;
 import StockMainAction.model.strategy.CandlePatternAnalyzer;
 import StockMainAction.model.strategy.CandlePatternTracker;
+import StockMainAction.model.strategy.TacticalAssessment;
+import StockMainAction.model.game.MarketEventDefinition;
 import StockMainAction.service.PersonalTradeService;
 import StockMainAction.util.logging.MarketLogger;
 import StockMainAction.util.logging.LogicAudit;
@@ -30,6 +55,7 @@ import java.util.List;
 import java.util.Random;
 import java.time.Clock;
 import java.nio.file.Path;
+import java.util.Optional;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledExecutorService;
@@ -44,6 +70,9 @@ import StockMainAction.model.user.UserAccount;
  */
 public class StockMarketModel implements AutoCloseable {
 
+    private static final int LAO_WANG_RETAIL_INDEX = 2;
+    private static final int KEVIN_RETAIL_INDEX = 3;
+
     // 市場核心對象
     private Stock stock;
     private OrderBook orderBook;
@@ -57,9 +86,23 @@ public class StockMarketModel implements AutoCloseable {
     // 小額噪音交易者（主動吃單/侵略性掛單，增加成交與波動）
     private List<NoiseTraderAI> noiseTraders;
     private List<InstitutionalTraderAI> institutionalInvestors;
+    private final ImportantActorRegistry importantActorRegistry = ImportantActorRegistry.defaults();
+    private volatile ActorIdentityResolver actorIdentityResolver = ActorIdentityResolver.empty();
+    private volatile List<NamedAgentAdapter> namedActorAdapters = List.of();
     private final CandlePatternTracker candlePatternTracker = new CandlePatternTracker(10);
     private volatile List<EliteBotCoordinator> eliteBots = List.of();
     private volatile List<BotStrategy> localBotStrategies = List.of();
+    private volatile KevinGoalCoordinator kevinGoalCoordinator;
+    private volatile KevinGoalStrategyMode kevinGoalStrategyMode = KevinGoalStrategyMode.LEGACY;
+    private volatile boolean kevinGoalStrategyMigrationEnabled;
+    private volatile KevinCadenceProfile kevinCadenceProfile = KevinCadenceProfile.disabled();
+    private volatile LaoWangRuntimeMode laoWangRuntimeMode = LaoWangRuntimeMode.LEGACY;
+    private volatile LaoWangRuntime laoWangRuntime;
+    private volatile BeliefRuntimeMode laoWangBeliefRuntimeMode = BeliefRuntimeMode.BELIEF_OFF;
+    private volatile BlackSharkRuntimeMode blackSharkRuntimeMode = BlackSharkRuntimeMode.LEGACY;
+    private volatile BlackSharkRuntime blackSharkRuntime;
+    private volatile YongshengRuntimeMode yongshengRuntimeMode = YongshengRuntimeMode.LEGACY;
+    private volatile YongshengRuntime yongshengRuntime;
     private volatile int eliteBotCount;
     private OpenAiDecisionProvider openAiDecisionProvider;
     private volatile int lastTradeVolume;
@@ -398,6 +441,8 @@ public class StockMarketModel implements AutoCloseable {
     private static final int MAX_TRANSACTION_HISTORY = 1000;
     private final TransactionJournal transactionJournal =
             new TransactionJournal(MAX_TRANSACTION_HISTORY);
+    private final TransactionAttributionIndex transactionAttributionIndex =
+            new TransactionAttributionIndex(MAX_TRANSACTION_HISTORY);
 
     // 線程安全鎖
     private final ReentrantLock orderBookLock = new ReentrantLock();
@@ -456,6 +501,10 @@ public class StockMarketModel implements AutoCloseable {
     public static class TraderSnapshot {
 
         public final String traderType;   // 例如 PERSONAL / MAIN_FORCE / MarketBehavior / NoiseTrader1...
+        /** Stable identity for a named actor; null for legacy-only/background actors. */
+        public final String agentId;
+        /** Public display name for a named actor; null keeps the legacy display fallback. */
+        public final String publicDisplayName;
         public final String role;         // 類別：個人 / 主力 / 做市 / 噪音 / 散戶
         public final double availableFunds;
         public final double frozenFunds;
@@ -469,7 +518,18 @@ public class StockMarketModel implements AutoCloseable {
                 double availableFunds, double frozenFunds,
                 int availableStocks, int frozenStocks,
                 double totalAssets, double profitPct, String extra) {
+            this(traderType, role, availableFunds, frozenFunds, availableStocks, frozenStocks,
+                    totalAssets, profitPct, extra, null, null);
+        }
+
+        public TraderSnapshot(String traderType, String role,
+                double availableFunds, double frozenFunds,
+                int availableStocks, int frozenStocks,
+                double totalAssets, double profitPct, String extra,
+                String agentId, String publicDisplayName) {
             this.traderType = traderType;
+            this.agentId = agentId;
+            this.publicDisplayName = publicDisplayName;
             this.role = role;
             this.availableFunds = availableFunds;
             this.frozenFunds = frozenFunds;
@@ -479,6 +539,40 @@ public class StockMarketModel implements AutoCloseable {
             this.profitPct = profitPct;
             this.extra = extra;
         }
+
+        public String getAgentId() {
+            return agentId;
+        }
+
+        public String getPublicDisplayName() {
+            return publicDisplayName;
+        }
+    }
+
+    private TraderSnapshot buildTraderSnapshot(
+            Trader trader,
+            String traderType,
+            String role,
+            double availableFunds,
+            double frozenFunds,
+            int availableStocks,
+            int frozenStocks,
+            double totalAssets,
+            double profitPct,
+            String extra) {
+        AgentIdentity identity = actorIdentityResolver.resolve(trader).orElse(null);
+        return new TraderSnapshot(
+                traderType,
+                role,
+                availableFunds,
+                frozenFunds,
+                availableStocks,
+                frozenStocks,
+                totalAssets,
+                profitPct,
+                extra,
+                identity == null ? null : identity.agentId(),
+                identity == null ? null : identity.displayName());
     }
 
     /**
@@ -494,7 +588,8 @@ public class StockMarketModel implements AutoCloseable {
             double assets = acc.getTotalFunds() + acc.getTotalStocks() * px;
             double initAssets = initialMainForceCash; // 主力初始持股預設 0
             double pct = (initAssets > 0) ? ((assets - initAssets) / initAssets * 100.0) : 0.0;
-            out.add(new TraderSnapshot(
+            out.add(buildTraderSnapshot(
+                    mainForce,
                     mainForce.getTraderType(),
                     "主力",
                     acc.getAvailableFunds(),
@@ -518,7 +613,8 @@ public class StockMarketModel implements AutoCloseable {
                 double assets = acc.getTotalFunds() + acc.getTotalStocks() * px;
                 double initAssets = marketMakerInitialCash + marketMakerInitialStocks * initialStockPrice;
                 double pct = (initAssets > 0) ? ((assets - initAssets) / initAssets * 100.0) : 0.0;
-                out.add(new TraderSnapshot(
+                out.add(buildTraderSnapshot(
+                        mm,
                         "MarketMaker" + (i + 1),
                         "做市",
                         acc.getAvailableFunds(),
@@ -542,7 +638,8 @@ public class StockMarketModel implements AutoCloseable {
                 double assets = acc.getTotalFunds() + acc.getTotalStocks() * px;
                 double initAssets = noiseTraderInitialCash + noiseTraderInitialStocks * initialStockPrice;
                 double pct = (initAssets > 0) ? ((assets - initAssets) / initAssets * 100.0) : 0.0;
-                out.add(new TraderSnapshot(
+                out.add(buildTraderSnapshot(
+                        nt,
                         nt.getTraderType(),
                         "噪音",
                         acc.getAvailableFunds(),
@@ -564,7 +661,7 @@ public class StockMarketModel implements AutoCloseable {
                 double assets = acc.getTotalFunds() + acc.getTotalStocks() * px;
                 double initAssets = investor.getInitialAssets();
                 double pct = initAssets > 0 ? (assets - initAssets) / initAssets * 100.0 : 0.0;
-                out.add(new TraderSnapshot(investor.getDisplayName(), investor.getInstitutionType().label(),
+                out.add(buildTraderSnapshot(investor, investor.getDisplayName(), investor.getInstitutionType().label(),
                         acc.getAvailableFunds(), acc.getFrozenFunds(), acc.getStockInventory(), acc.getFrozenStocks(),
                         assets, pct, investor.getStatus()));
             }
@@ -581,7 +678,8 @@ public class StockMarketModel implements AutoCloseable {
                 double assets = acc.getTotalFunds() + acc.getTotalStocks() * px;
                 double initAssets = initialRetailCash; // 散戶初始持股預設 0
                 double pct = (initAssets > 0) ? ((assets - initAssets) / initAssets * 100.0) : 0.0;
-                out.add(new TraderSnapshot(
+                out.add(buildTraderSnapshot(
+                        ri,
                         ri.getTraderType(),
                         "散戶",
                         acc.getAvailableFunds(),
@@ -602,7 +700,8 @@ public class StockMarketModel implements AutoCloseable {
             double assets = acc.getTotalFunds() + acc.getTotalStocks() * px;
             double initAssets = initialPersonalCash; // 個人戶初始持股預設 0
             double pct = (initAssets > 0) ? ((assets - initAssets) / initAssets * 100.0) : 0.0;
-            out.add(new TraderSnapshot(
+            out.add(buildTraderSnapshot(
+                    userInvestor,
                     userInvestor.getTraderType(),
                     "個人",
                     acc.getAvailableFunds(),
@@ -724,6 +823,9 @@ public class StockMarketModel implements AutoCloseable {
             // 初始化噪音交易者（多個）
             initializeNoiseTraders(noiseTraderCount);
 
+            // 所有既有 AI 建立完成後才做身份綁定；此步驟不建立新的 Trader 或帳戶。
+            initializeImportantActors();
+
             logger.info("市場模型初始化完成", "MODEL_INIT");
         } catch (Exception e) {
             logger.error("市場模型初始化失敗: " + e.getMessage(), "MODEL_INIT");
@@ -792,6 +894,104 @@ public class StockMarketModel implements AutoCloseable {
         }
     }
 
+    private void initializeImportantActors() {
+        List<NamedAgentAdapter> bound = ImportantActorBinder.bind(
+                importantActorRegistry,
+                mainForce,
+                marketMakers,
+                institutionalInvestors,
+                retailInvestors);
+        ActorIdentityResolver resolver = new ActorIdentityResolver(bound);
+        transactionAttributionIndex.clear();
+        actorIdentityResolver = resolver;
+        namedActorAdapters = resolver.namedActors();
+        initializeBlackSharkRuntime();
+        initializeYongshengRuntime();
+        initializeKevinGoalCoordinator();
+        initializeLaoWangRuntime();
+        logger.info("六位重要 NPC identity binding 完成", "MODEL_INIT");
+    }
+
+    private void initializeBlackSharkRuntime() {
+        blackSharkRuntime = null;
+        NamedAgentAdapter blackShark = actorIdentityResolver
+                .findAdapter("actor.black_shark_capital")
+                .orElseThrow(() -> new IllegalStateException(
+                        "actor.black_shark_capital identity binding missing"));
+        if (!(blackShark.getDelegate() instanceof InstitutionalTraderAI institutional)) {
+            throw new IllegalStateException(
+                    "actor.black_shark_capital must reuse InstitutionalTraderAI");
+        }
+        if (institutional.getInstitutionType() != InstitutionalTraderAI.Type.FOREIGN) {
+            throw new IllegalStateException(
+                    "actor.black_shark_capital must bind FOREIGN delegate");
+        }
+        blackSharkRuntime = new BlackSharkRuntime(
+                blackShark.getIdentity(), stock.getName(), institutional);
+    }
+
+    private void initializeYongshengRuntime() {
+        yongshengRuntime = null;
+        NamedAgentAdapter yongsheng = actorIdentityResolver
+                .findAdapter("actor.yongsheng_investment")
+                .orElseThrow(() -> new IllegalStateException(
+                        "actor.yongsheng_investment identity binding missing"));
+        if (!(yongsheng.getDelegate() instanceof InstitutionalTraderAI institutional)) {
+            throw new IllegalStateException(
+                    "actor.yongsheng_investment must reuse InstitutionalTraderAI");
+        }
+        if (institutional.getInstitutionType() != InstitutionalTraderAI.Type.INVESTMENT_TRUST) {
+            throw new IllegalStateException(
+                    "actor.yongsheng_investment must bind INVESTMENT_TRUST delegate");
+        }
+        yongshengRuntime = new YongshengRuntime(
+                yongsheng.getIdentity(), stock.getName(), institutional);
+    }
+
+    private void initializeKevinGoalCoordinator() {
+        kevinGoalCoordinator = null;
+        if (retailInvestors == null || localBotStrategies == null
+                || retailInvestors.size() <= KEVIN_RETAIL_INDEX
+                || localBotStrategies.size() <= KEVIN_RETAIL_INDEX) return;
+        NamedAgentAdapter kevin = actorIdentityResolver.findAdapter("actor.kevin")
+                .orElseThrow(() -> new IllegalStateException("actor.kevin identity binding missing"));
+        RetailInvestorAI owner = retailInvestors.get(KEVIN_RETAIL_INDEX);
+        if (kevin.getDelegate() != owner) {
+            throw new IllegalStateException("actor.kevin must reuse retail investor index 3");
+        }
+        kevinGoalCoordinator = new KevinGoalCoordinator(
+                kevin.getAgentId(), stock.getName(), owner,
+                localBotStrategies.get(KEVIN_RETAIL_INDEX), BotPersonality.BREAKOUT_SCOUT);
+        kevinGoalCoordinator.setCadenceProfile(kevinCadenceProfile);
+        kevinGoalCoordinator.setStrategyMode(kevinGoalStrategyMode);
+    }
+
+    private void initializeLaoWangRuntime() {
+        laoWangRuntime = null;
+        if (retailInvestors == null || localBotStrategies == null
+                || retailInvestors.size() <= LAO_WANG_RETAIL_INDEX
+                || localBotStrategies.size() <= LAO_WANG_RETAIL_INDEX) return;
+        NamedAgentAdapter laoWang = actorIdentityResolver.findAdapter(LaoWangRuntime.ACTOR_ID)
+                .orElseThrow(() -> new IllegalStateException(
+                        "actor.lao_wang identity binding missing"));
+        RetailInvestorAI owner = retailInvestors.get(LAO_WANG_RETAIL_INDEX);
+        if (laoWang.getDelegate() != owner) {
+            throw new IllegalStateException("actor.lao_wang must reuse retail investor index 2");
+        }
+        if (!"RetailInvestor3".equals(owner.getTraderID())
+                || BotPersonality.forIndex(LAO_WANG_RETAIL_INDEX)
+                        != BotPersonality.CONTRARIAN) {
+            throw new IllegalStateException("actor.lao_wang legacy personality binding mismatch");
+        }
+        laoWangRuntime = new LaoWangRuntime(
+                laoWang.getIdentity(),
+                stock.getName(),
+                owner,
+                localBotStrategies.get(LAO_WANG_RETAIL_INDEX));
+        laoWangRuntime.setMode(laoWangRuntimeMode);
+        laoWangRuntime.requestBeliefMode(laoWangBeliefRuntimeMode);
+    }
+
     /**
      * 初始化多個自動化散戶
      */
@@ -858,6 +1058,8 @@ public class StockMarketModel implements AutoCloseable {
             if (closed) throw new IllegalStateException("StockMarketModel is closed");
             try {
                 timeStep++;
+                LaoWangRuntime beliefRuntime = laoWangRuntime;
+                if (beliefRuntime != null) beliefRuntime.applyBeliefModeAtTick(timeStep);
                 candlePatternTracker.update(timeStep - 1, stock.getPrice(), lastTradeVolume);
                 advanceMarketEventState();
 
@@ -900,7 +1102,15 @@ public class StockMarketModel implements AutoCloseable {
                 // 1c. 三大法人：不同週期、倉位及事件敏感度的方向性交易。
                 if (institutionalInvestors != null) {
                     for (InstitutionalTraderAI investor : institutionalInvestors) {
-                        try { investor.makeDecision(); }
+                        try {
+                            if (isBlackSharkCandidate(investor)) {
+                                executeBlackSharkCandidate();
+                            } else if (isYongshengCandidate(investor)) {
+                                executeYongshengCandidate();
+                            } else {
+                                investor.makeDecision();
+                            }
+                        }
                         catch (Exception ex) { logger.warn(investor.getDisplayName() + " tick failed: " + ex.getMessage(), "INSTITUTIONAL_BEHAVIOR"); }
                     }
                 }
@@ -920,13 +1130,80 @@ public class StockMarketModel implements AutoCloseable {
                 }
 
                 // 4. 處理訂單簿，撮合訂單（需加鎖保護）
+                boolean settlementCommitted = false;
                 try {
                     orderBookLock.lock(); // 加鎖
                     orderBook.processOrders(stock);
+                    settlementCommitted = true;
                 } catch (Exception e) {
                     logger.error("訂單簿處理發生錯誤：" + e.getMessage(), "ORDER_PROCESSING");
                 } finally {
                     orderBookLock.unlock(); // 解鎖
+                }
+                if (settlementCommitted && isBlackSharkCandidateRuntimeActive()) {
+                    try {
+                        InstitutionalTraderAI actor = blackSharkRuntime.actor();
+                        blackSharkRuntime.onAfterSettlement(
+                                actor.getAccount().snapshot(), stock.getPrice(), timeStep,
+                                InstitutionalOpenOrderSnapshot.ownedBy(orderBook, actor));
+                    } catch (Exception e) {
+                        logger.error("Black Shark Goal 結算進度更新發生錯誤：" + e.getMessage(), "GOAL_PROGRESS");
+                    }
+                }
+                if (settlementCommitted && isYongshengCandidateRuntimeActive()) {
+                    try {
+                        InstitutionalTraderAI actor = yongshengRuntime.actor();
+                        yongshengRuntime.onAfterSettlement(
+                                actor.getAccount().snapshot(), stock.getPrice(), timeStep,
+                                InstitutionalOpenOrderSnapshot.ownedBy(orderBook, actor));
+                    } catch (Exception e) {
+                        logger.error("Yongsheng Goal 結算進度更新發生錯誤：" + e.getMessage(), "GOAL_PROGRESS");
+                    }
+                }
+                if (settlementCommitted && kevinGoalStrategyMigrationEnabled
+                        && kevinGoalCoordinator != null) {
+                    try {
+                        List<String> kevinOpenOrderIds = new ArrayList<>();
+                        orderBook.getBuyOrders().stream()
+                                .filter(order -> order.getTrader() == retailInvestors.get(KEVIN_RETAIL_INDEX))
+                                .map(Order::getId)
+                                .forEach(kevinOpenOrderIds::add);
+                        orderBook.getSellOrders().stream()
+                                .filter(order -> order.getTrader() == retailInvestors.get(KEVIN_RETAIL_INDEX))
+                                .map(Order::getId)
+                                .forEach(kevinOpenOrderIds::add);
+                        kevinGoalCoordinator.onAfterSettlement(
+                                timeStep, stock.getPrice(), kevinOpenOrderIds);
+                    } catch (Exception e) {
+                        logger.error("Kevin Goal 結算進度更新發生錯誤：" + e.getMessage(), "GOAL_PROGRESS");
+                    }
+                }
+                if (settlementCommitted && isLaoWangCandidateRuntimeActive()) {
+                    try {
+                        List<String> laoWangOpenOrderIds = new ArrayList<>();
+                        orderBook.getBuyOrders().stream()
+                                .filter(order -> order.getTrader()
+                                        == retailInvestors.get(LAO_WANG_RETAIL_INDEX))
+                                .map(Order::getId)
+                                .forEach(laoWangOpenOrderIds::add);
+                        orderBook.getSellOrders().stream()
+                                .filter(order -> order.getTrader()
+                                        == retailInvestors.get(LAO_WANG_RETAIL_INDEX))
+                                .map(Order::getId)
+                                .forEach(laoWangOpenOrderIds::add);
+                        laoWangRuntime.onAfterSettlement(
+                                timeStep, stock.getPrice(), laoWangOpenOrderIds);
+                    } catch (Exception e) {
+                        logger.error("Lao Wang Goal 結算進度更新發生錯誤：" + e.getMessage(), "GOAL_PROGRESS");
+                    }
+                }
+                if (settlementCommitted && isLaoWangBeliefRuntimeActive()) {
+                    try {
+                        laoWangRuntime.onBeliefAfterSettlement(timeStep);
+                    } catch (Exception e) {
+                        logger.error("Lao Wang Belief 結算觀察佇列更新發生錯誤："
+                                + e.getMessage(), "BELIEF_OBSERVATION");
+                    }
                 }
 
                 // 5. 更新市場分析數據
@@ -945,6 +1222,107 @@ public class StockMarketModel implements AutoCloseable {
                 logger.error("主模擬流程發生未處理的錯誤：" + e.getMessage(), "MARKET_SIMULATION");
             }
         }
+    }
+
+    private boolean isBlackSharkCandidate(InstitutionalTraderAI investor) {
+        return blackSharkRuntimeMode == BlackSharkRuntimeMode.CANDIDATE
+                && blackSharkRuntime != null
+                && blackSharkRuntime.actor() == investor;
+    }
+
+    private boolean isBlackSharkCandidateRuntimeActive() {
+        return blackSharkRuntimeMode == BlackSharkRuntimeMode.CANDIDATE
+                && blackSharkRuntime != null;
+    }
+
+    private boolean isYongshengCandidate(InstitutionalTraderAI investor) {
+        return yongshengRuntimeMode == YongshengRuntimeMode.CANDIDATE
+                && yongshengRuntime != null
+                && yongshengRuntime.actor() == investor;
+    }
+
+    private boolean isYongshengCandidateRuntimeActive() {
+        return yongshengRuntimeMode == YongshengRuntimeMode.CANDIDATE
+                && yongshengRuntime != null;
+    }
+
+    private boolean isLaoWangCandidate(int retailIndex) {
+        return retailIndex == LAO_WANG_RETAIL_INDEX
+                && (laoWangRuntimeMode == LaoWangRuntimeMode.CANDIDATE
+                || laoWangRuntime != null && laoWangRuntime.isCompatibilityGoalHandoffActive())
+                && !isLaoWangGoalAwareRuntimeActive()
+                && laoWangRuntime != null;
+    }
+
+    private boolean isLaoWangCandidateRuntimeActive() {
+        return laoWangRuntime != null
+                && (laoWangRuntimeMode == LaoWangRuntimeMode.CANDIDATE
+                || laoWangRuntime.isCompatibilityGoalHandoffActive()
+                || isLaoWangGoalAwareRuntimeActive());
+    }
+
+    private boolean isLaoWangGoalAware(int retailIndex) {
+        return retailIndex == LAO_WANG_RETAIL_INDEX
+                && isLaoWangGoalAwareRuntimeActive();
+    }
+
+    private boolean isLaoWangGoalAwareRuntimeActive() {
+        return laoWangRuntime != null && laoWangRuntime.isGoalAwareActive();
+    }
+
+    private boolean isLaoWangBeliefRuntimeActive() {
+        return laoWangRuntime != null
+                && (laoWangRuntime.beliefMode() == BeliefRuntimeMode.OBSERVE_ONLY
+                || laoWangRuntime.beliefMode() == BeliefRuntimeMode.GOAL_SHADOW
+                || laoWangRuntime.beliefMode() == BeliefRuntimeMode.GOAL_AWARE);
+    }
+
+    private void executeBlackSharkCandidate() {
+        BlackSharkRuntime runtime = blackSharkRuntime;
+        if (runtime == null) return;
+        runtime.tick(this::createBlackSharkRuntimeInput);
+    }
+
+    private void executeYongshengCandidate() {
+        YongshengRuntime runtime = yongshengRuntime;
+        if (runtime == null) return;
+        runtime.tick(this::createYongshengRuntimeInput);
+    }
+
+    private InstitutionalRuntimeInput createBlackSharkRuntimeInput() {
+        BlackSharkRuntime runtime = blackSharkRuntime;
+        if (runtime == null) throw new IllegalStateException("Black Shark runtime is unavailable");
+        InstitutionalTraderAI actor = runtime.actor();
+        NamedAgentAdapter identity = actorIdentityResolver
+                .findAdapter("actor.black_shark_capital")
+                .orElseThrow(() -> new IllegalStateException(
+                        "actor.black_shark_capital identity binding missing"));
+        InstitutionalOpenOrderSnapshot openOrders =
+                InstitutionalOpenOrderSnapshot.ownedBy(orderBook, actor);
+        MarketSnapshot snapshot = createInstitutionalMarketSnapshot(actor, openOrders);
+        MarketEventDefinition.Effect eventEffect = getEventEffect(
+                MarketEventDefinition.Role.FOREIGN, actor.getDisplayName());
+        return new InstitutionalRuntimeInput(
+                identity.getAgentId(), snapshot, actor.getAccount().snapshot(), eventEffect,
+                timeStep, openOrders, orderBook::getTickSize, orderBook::adjustPriceToUnit);
+    }
+
+    private InstitutionalRuntimeInput createYongshengRuntimeInput() {
+        YongshengRuntime runtime = yongshengRuntime;
+        if (runtime == null) throw new IllegalStateException("Yongsheng runtime is unavailable");
+        InstitutionalTraderAI actor = runtime.actor();
+        NamedAgentAdapter identity = actorIdentityResolver
+                .findAdapter("actor.yongsheng_investment")
+                .orElseThrow(() -> new IllegalStateException(
+                        "actor.yongsheng_investment identity binding missing"));
+        InstitutionalOpenOrderSnapshot openOrders =
+                InstitutionalOpenOrderSnapshot.ownedBy(orderBook, actor);
+        MarketSnapshot snapshot = createInstitutionalMarketSnapshot(actor, openOrders);
+        MarketEventDefinition.Effect eventEffect = getEventEffect(
+                MarketEventDefinition.Role.INVESTMENT_TRUST, actor.getDisplayName());
+        return new InstitutionalRuntimeInput(
+                identity.getAgentId(), snapshot, actor.getAccount().snapshot(), eventEffect,
+                timeStep, openOrders, orderBook::getTickSize, orderBook::adjustPriceToUnit);
     }
 
     /**
@@ -1177,6 +1555,8 @@ public class StockMarketModel implements AutoCloseable {
             }
             eliteBots = List.of();
             localBotStrategies = List.of();
+            kevinGoalCoordinator = null;
+            laoWangRuntime = null;
         }
     }
 
@@ -1191,6 +1571,12 @@ public class StockMarketModel implements AutoCloseable {
         List<BotStrategy> localStrategies = localBotStrategies;
         BotMarketFrame frame = createBotMarketFrame();
         RetailBotConfig botConfig = currentRetailBotConfig();
+        if (kevinGoalStrategyMigrationEnabled && kevinGoalCoordinator != null
+                && retailInvestors.size() > KEVIN_RETAIL_INDEX) {
+            // The eligibility probe below is still a legacy strategy call; establish Kevin's Goal first.
+            kevinGoalCoordinator.ensureGoalBeforeStrategy(
+                    createMarketSnapshot(frame, retailInvestors.get(KEVIN_RETAIL_INDEX)));
+        }
         java.util.Set<Integer> aggressiveBots = selectAggressiveOpportunityBots(
                 frame, botConfig, coordinators, localStrategies);
         for (int i = 0; i < retailInvestors.size(); i++) {
@@ -1198,19 +1584,147 @@ public class StockMarketModel implements AutoCloseable {
             MarketSnapshot snapshot = createMarketSnapshot(frame, investor);
             var eventEffect = getEventEffect(StockMainAction.model.game.MarketEventDefinition.Role.RETAIL,
                     investor.getDisplayName());
-            if (i < coordinators.size()) {
+            BeliefView laoWangBeliefView = null;
+            List<OwnerOpenOrderDiagnostic> laoWangOpenOrderDiagnostics = List.of();
+            if (i == LAO_WANG_RETAIL_INDEX && isLaoWangBeliefRuntimeActive()) {
+                LaoWangRuntime runtime = laoWangRuntime;
+                List<Order> ownOpenOrders = laoWangOpenOrders(investor);
+                ActorObservation observation = ActorObservationAdapter.fromRetailSnapshot(
+                        LaoWangRuntime.ACTOR_ID,
+                        snapshot,
+                        investor.getAccount().snapshot(),
+                        ownOpenOrders,
+                        investor,
+                        eventEffect);
+                laoWangOpenOrderDiagnostics = ownOpenOrders.stream()
+                        .map(order -> OwnerOpenOrderDiagnostic.fromOwnedOrder(
+                                order, investor, LaoWangRuntime.ACTOR_ID))
+                        .filter(java.util.Objects::nonNull)
+                        .toList();
+                // Belief observation remains actor-local. GOAL_SHADOW retains
+                // this immutable view for shadow evaluation only; production
+                // Goal/execution continues on the existing path below.
+                laoWangBeliefView = runtime.observeBeliefPreDecision(observation);
+            }
+            if (isLaoWangGoalAware(i)) {
+                LaoWangRuntime runtime = laoWangRuntime;
+                runtime.configure(botConfig);
+                runtime.configureEvent(eventEffect);
+                TacticalAssessment tactical = runtime.evaluateSource(
+                        snapshot, aggressiveBots.contains(i));
+                boolean executionAllowed = investor.prepareBotExecution(snapshot);
+                NamedAgentRuntime.DecisionCycle cycle = runtime.prepareGoalAware(
+                        snapshot,
+                        botConfig,
+                        eventEffect,
+                        laoWangBeliefView,
+                        tactical,
+                        aggressiveBots.contains(i),
+                        executionAllowed,
+                        pendingOwnBuyStocks(investor),
+                        orderBook.getMaxMarketSlippageRatio(),
+                        orderBook::getTickSize,
+                        orderBook::adjustPriceToUnit);
+                for (var intent : cycle.proposal().intents()) {
+                    var result = investor.executePreparedIntent(intent, snapshot);
+                    runtime.recordPreparedIntentExecution(intent, result, snapshot.tick());
+                }
+            } else if (isLaoWangCandidate(i)) {
+                LaoWangRuntime runtime = laoWangRuntime;
+                runtime.configure(botConfig);
+                runtime.configureEvent(eventEffect);
+                // Keep the legacy source's state/RNG evaluation point while
+                // still creating the Goal before tactical execution.
+                runtime.ensureGoalBeforeStrategy(snapshot);
+                runtime.evaluateSource(snapshot, aggressiveBots.contains(i));
+                boolean executionAllowed = investor.prepareBotExecution(snapshot);
+                NamedAgentRuntime.DecisionCycle cycle = runtime.prepare(
+                        snapshot,
+                        botConfig,
+                        eventEffect,
+                        aggressiveBots.contains(i),
+                        executionAllowed,
+                        pendingOwnBuyStocks(investor),
+                        orderBook.getMaxMarketSlippageRatio(),
+                        orderBook::getTickSize,
+                        orderBook::adjustPriceToUnit);
+                if (i == LAO_WANG_RETAIL_INDEX && laoWangBeliefView != null
+                        && runtime.isBeliefGoalShadowActive()) {
+                    runtime.evaluateBeliefGoalShadow(
+                            snapshot, investor.getAccount().snapshot(), eventEffect,
+                            laoWangBeliefView, runtime.tacticalPolicy().decisionFor(snapshot.tick()),
+                            laoWangOpenOrderDiagnostics);
+                }
+                for (var intent : cycle.proposal().intents()) {
+                    var result = investor.executePreparedIntent(intent, snapshot);
+                    runtime.recordPreparedIntentExecution(intent, result, snapshot.tick());
+                }
+            } else if (i < coordinators.size()) {
                 coordinators.get(i).configure(botConfig);
                 coordinators.get(i).configureEvent(eventEffect);
                 BotDecision decision = coordinators.get(i).decide(snapshot, aggressiveBots.contains(i));
+                if (i == LAO_WANG_RETAIL_INDEX && laoWangBeliefView != null
+                        && laoWangRuntime != null && laoWangRuntime.isBeliefGoalShadowActive()) {
+                    laoWangRuntime.evaluateBeliefGoalShadow(
+                            snapshot, investor.getAccount().snapshot(), eventEffect,
+                            laoWangBeliefView, decision, laoWangOpenOrderDiagnostics);
+                }
                 investor.executeBotDecision(decision, snapshot);
             } else {
                 BotStrategy strategy = i < localStrategies.size()
                         ? localStrategies.get(i) : new RegimeAwareBotStrategy(BotPersonality.forIndex(i), i);
-                strategy.configure(botConfig);
-                strategy.configureEvent(eventEffect);
-                investor.executeBotDecision(strategy.decide(snapshot, aggressiveBots.contains(i)), snapshot);
+                if (i == KEVIN_RETAIL_INDEX && kevinGoalStrategyMigrationEnabled
+                        && kevinGoalCoordinator != null) {
+                    kevinGoalCoordinator.configure(botConfig);
+                    kevinGoalCoordinator.configureEvent(eventEffect);
+                    boolean executionAllowed = investor.prepareBotExecution(snapshot);
+                    KevinGoalCoordinator.DecisionCycle cycle = kevinGoalCoordinator.prepare(
+                            snapshot,
+                            botConfig,
+                            eventEffect,
+                            aggressiveBots.contains(i),
+                            executionAllowed,
+                            pendingOwnBuyStocks(investor),
+                            orderBook.getMaxMarketSlippageRatio(),
+                            orderBook::getTickSize,
+                            orderBook::adjustPriceToUnit);
+                    for (var intent : cycle.proposal().intents()) {
+                        var result = investor.executePreparedIntent(intent, snapshot);
+                        kevinGoalCoordinator.recordPreparedIntentExecution(intent, result, snapshot.tick());
+                    }
+                } else {
+                    strategy.configure(botConfig);
+                    strategy.configureEvent(eventEffect);
+                    BotDecision decision = strategy.decide(snapshot, aggressiveBots.contains(i));
+                    if (i == LAO_WANG_RETAIL_INDEX && laoWangBeliefView != null
+                            && laoWangRuntime != null && laoWangRuntime.isBeliefGoalShadowActive()) {
+                        laoWangRuntime.evaluateBeliefGoalShadow(
+                                snapshot, investor.getAccount().snapshot(), eventEffect,
+                                laoWangBeliefView, decision, laoWangOpenOrderDiagnostics);
+                    }
+                    investor.executeBotDecision(decision, snapshot);
+                }
             }
         }
+    }
+
+    private int pendingOwnBuyStocks(RetailInvestorAI investor) {
+        long pending = orderBook.getBuyOrders().stream()
+                .filter(order -> order.getTrader() == investor)
+                .mapToLong(Order::getVolume)
+                .sum();
+        return pending >= Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) Math.max(0L, pending);
+    }
+
+    private List<Order> laoWangOpenOrders(RetailInvestorAI investor) {
+        List<Order> result = new ArrayList<>();
+        orderBook.getBuyOrders().stream()
+                .filter(order -> order.getTrader() == investor)
+                .forEach(result::add);
+        orderBook.getSellOrders().stream()
+                .filter(order -> order.getTrader() == investor)
+                .forEach(result::add);
+        return List.copyOf(result);
     }
 
     private RetailBotConfig currentRetailBotConfig() {
@@ -1241,6 +1755,13 @@ public class StockMarketModel implements AutoCloseable {
                 BotStrategy bot = localStrategies.get(i);
                 bot.configure(config);
                 ready = bot.canTakeOpportunity(snapshot);
+                if (ready && i == KEVIN_RETAIL_INDEX && kevinGoalCoordinator != null
+                        && kevinGoalCoordinator.isCadenceCandidateEnabled()) {
+                    // The source seam ignores its legacy cooldown in candidate
+                    // mode; the coordinator owns the external cadence gate.
+                    // This remains read-only and avoids a second source call.
+                    ready = kevinGoalCoordinator.canTakeOpportunity(snapshot);
+                }
             } else ready = false;
             if (ready) eligible.add(i);
         }
@@ -1322,6 +1843,36 @@ public class StockMarketModel implements AutoCloseable {
                 account.getTotalStocks(), investor.getAverageCostPrice(), frame.openOrders().getOrDefault(investor, 0),
                 frame.macdHistogram(), frame.stochasticK(), frame.vwap(), frame.averageVolume(),
                 frame.lastTradeVolume(), getCandlePatternSignal().score(), getCandlePatternSignal().label());
+    }
+
+    /**
+     * Builds the institutional observation from the same market/account
+     * objects used by the legacy actor. It performs no random draw and does
+     * not submit, cancel, match, or settle an order.
+     */
+    MarketSnapshot createInstitutionalMarketSnapshot(InstitutionalTraderAI investor) {
+        return createInstitutionalMarketSnapshot(
+                investor, InstitutionalOpenOrderSnapshot.ownedBy(orderBook, investor));
+    }
+
+    private MarketSnapshot createInstitutionalMarketSnapshot(
+            InstitutionalTraderAI investor, InstitutionalOpenOrderSnapshot openOrders) {
+        UserAccount account = investor.getAccount();
+        List<Order> bids = orderBook.getTopBuyOrders(1);
+        List<Order> asks = orderBook.getTopSellOrders(1);
+        double bestBid = bids.isEmpty() ? 0.0 : bids.get(0).getPrice();
+        double bestAsk = asks.isEmpty() ? 0.0 : asks.get(0).getPrice();
+        int bidVolume = bids.isEmpty() ? 0 : bids.get(0).getVolume();
+        int askVolume = asks.isEmpty() ? 0 : asks.get(0).getVolume();
+        CandlePatternAnalyzer.Signal candle = getCandlePatternSignal();
+        return new MarketSnapshot(
+                timeStep, stock.getPrice(), marketAnalyzer.calculateSMA(), marketAnalyzer.getRSI(),
+                marketAnalyzer.getVolatility(), marketAnalyzer.getRecentPriceTrend(),
+                bestBid, bestAsk, bidVolume, askVolume, account.getAvailableFunds(),
+                account.getStockInventory(), account.getTotalFunds(), account.getTotalStocks(),
+                0.0, openOrders.orderCount(), getLastMacdHist(), getLastK(),
+                marketAnalyzer.getWeightedAveragePrice(), marketAnalyzer.getRecentAverageVolume(),
+                lastTradeVolume, candle.score(), candle.label());
     }
 
     /**
@@ -1629,6 +2180,20 @@ public class StockMarketModel implements AutoCloseable {
     // 添加成交記錄的方法
     public void addTransaction(Transaction transaction) {
         lastTradeVolume = transaction == null ? 0 : Math.max(0, transaction.getVolume());
+        if (transaction != null) {
+            TransactionAttribution attribution =
+                    TransactionAttribution.from(transaction, actorIdentityResolver);
+            transactionAttributionIndex.record(attribution);
+            if (kevinGoalStrategyMigrationEnabled && kevinGoalCoordinator != null) {
+                kevinGoalCoordinator.recordCommittedTransaction(transaction, attribution, timeStep);
+            }
+            if (isLaoWangCandidateRuntimeActive()) {
+                laoWangRuntime.recordCommittedTransaction(transaction, attribution, timeStep);
+            }
+            if (isLaoWangBeliefRuntimeActive()) {
+                laoWangRuntime.recordBeliefCommittedTransaction(transaction, attribution, timeStep);
+            }
+        }
         transactionJournal.add(transaction);
         notifyTransactionAdded(transaction);
     }
@@ -1661,6 +2226,233 @@ public class StockMarketModel implements AutoCloseable {
     // 獲取最近N筆成交記錄
     public List<Transaction> getRecentTransactions(int n) {
         return transactionJournal.recent(n);
+    }
+
+    public ImportantActorRegistry getImportantActorRegistry() {
+        return importantActorRegistry;
+    }
+
+    public ActorIdentityResolver getActorIdentityResolver() {
+        return actorIdentityResolver;
+    }
+
+    public List<NamedAgentAdapter> getNamedActors() {
+        return namedActorAdapters;
+    }
+
+    public Optional<NamedAgentAdapter> getNamedActor(String agentId) {
+        return actorIdentityResolver.findAdapter(agentId);
+    }
+
+    /** Black Shark-only rollback switch; default is the unchanged legacy path. */
+    public BlackSharkRuntimeMode getBlackSharkRuntimeMode() {
+        return blackSharkRuntimeMode;
+    }
+
+    public void setBlackSharkRuntimeMode(BlackSharkRuntimeMode mode) {
+        blackSharkRuntimeMode = java.util.Objects.requireNonNull(mode, "mode");
+    }
+
+    public void setBlackSharkCandidateEnabled(boolean enabled) {
+        setBlackSharkRuntimeMode(enabled
+                ? BlackSharkRuntimeMode.CANDIDATE : BlackSharkRuntimeMode.LEGACY);
+    }
+
+    public boolean isBlackSharkCandidateEnabled() {
+        return blackSharkRuntimeMode == BlackSharkRuntimeMode.CANDIDATE
+                && blackSharkRuntime != null;
+    }
+
+    /** Runtime-only actor-scoped diagnostics; private Goal/Tactical/Risk data stays out of UI. */
+    BlackSharkRuntimeSupport.Snapshot getBlackSharkRuntimeDiagnostics() {
+        BlackSharkRuntime runtime = blackSharkRuntime;
+        return runtime == null ? new BlackSharkRuntimeSupport.Snapshot(
+                "actor.black_shark_capital", 0, 0, 0, 0, 0,
+                null, null, null, null, null, null) : runtime.support().snapshot();
+    }
+
+    /** Yongsheng-only rollback switch; startup remains the unchanged legacy path. */
+    public YongshengRuntimeMode getYongshengRuntimeMode() {
+        return yongshengRuntimeMode;
+    }
+
+    public void setYongshengRuntimeMode(YongshengRuntimeMode mode) {
+        yongshengRuntimeMode = java.util.Objects.requireNonNull(mode, "mode");
+    }
+
+    public void setYongshengCandidateEnabled(boolean enabled) {
+        setYongshengRuntimeMode(enabled
+                ? YongshengRuntimeMode.CANDIDATE : YongshengRuntimeMode.LEGACY);
+    }
+
+    public boolean isYongshengCandidateEnabled() {
+        return yongshengRuntimeMode == YongshengRuntimeMode.CANDIDATE
+                && yongshengRuntime != null;
+    }
+
+    /** Runtime-only actor-scoped diagnostics; private Goal/Tactical/Risk data stays out of UI. */
+    InstitutionalRuntimeSupport.Snapshot getYongshengRuntimeDiagnostics() {
+        YongshengRuntime runtime = yongshengRuntime;
+        return runtime == null ? new InstitutionalRuntimeSupport.Snapshot(
+                "actor.yongsheng_investment", 0, 0, 0, 0, 0,
+                null, null, null, null, null, null) : runtime.support().snapshot();
+    }
+
+    /** Lao Wang-only rollback switch; startup remains the unchanged legacy path. */
+    public LaoWangRuntimeMode getLaoWangRuntimeMode() {
+        return laoWangRuntimeMode;
+    }
+
+    public void setLaoWangRuntimeMode(LaoWangRuntimeMode mode) {
+        LaoWangRuntimeMode selected = java.util.Objects.requireNonNull(mode, "mode");
+        laoWangRuntimeMode = selected;
+        LaoWangRuntime runtime = laoWangRuntime;
+        if (runtime != null) runtime.setMode(selected);
+    }
+
+    public void setLaoWangCandidateEnabled(boolean enabled) {
+        setLaoWangRuntimeMode(enabled
+                ? LaoWangRuntimeMode.CANDIDATE : LaoWangRuntimeMode.LEGACY);
+    }
+
+    public boolean isLaoWangCandidateEnabled() {
+        return laoWangRuntimeMode == LaoWangRuntimeMode.CANDIDATE
+                && laoWangRuntime != null;
+    }
+
+    /** Lao Wang-only Phase2C.2 belief switch; requested changes apply next tick. */
+    public BeliefRuntimeMode getLaoWangBeliefRuntimeMode() {
+        LaoWangRuntime runtime = laoWangRuntime;
+        return runtime == null ? laoWangBeliefRuntimeMode : runtime.beliefMode();
+    }
+
+    public BeliefRuntimeMode getLaoWangBeliefRequestedMode() {
+        LaoWangRuntime runtime = laoWangRuntime;
+        return runtime == null ? laoWangBeliefRuntimeMode : runtime.requestedBeliefMode();
+    }
+
+    public void setLaoWangBeliefRuntimeMode(BeliefRuntimeMode mode) {
+        BeliefRuntimeMode selected = java.util.Objects.requireNonNull(mode, "mode");
+        laoWangBeliefRuntimeMode = selected;
+        LaoWangRuntime runtime = laoWangRuntime;
+        if (runtime != null) runtime.requestBeliefMode(selected);
+    }
+
+    public void setLaoWangObserveOnlyEnabled(boolean enabled) {
+        setLaoWangBeliefRuntimeMode(enabled
+                ? BeliefRuntimeMode.OBSERVE_ONLY : BeliefRuntimeMode.BELIEF_OFF);
+    }
+
+    public boolean isLaoWangObserveOnlyEnabled() {
+        return getLaoWangBeliefRuntimeMode() == BeliefRuntimeMode.OBSERVE_ONLY;
+    }
+
+    /** Runtime-only validation evidence; private Belief state is not UI data. */
+    BeliefDiagnosticSnapshot getLaoWangBeliefDiagnostics() {
+        LaoWangRuntime runtime = laoWangRuntime;
+        return runtime == null
+                ? BeliefDiagnosticSnapshot.empty(LaoWangRuntime.ACTOR_ID)
+                : runtime.beliefDiagnosticsSnapshot();
+    }
+
+    /** Runtime-only Phase2C.5 shadow evidence; never projected to formal UI. */
+    GoalShadowDiagnosticsSnapshot getLaoWangGoalShadowDiagnostics() {
+        LaoWangRuntime runtime = laoWangRuntime;
+        return runtime == null
+                ? GoalShadowDiagnosticsSnapshot.empty(LaoWangRuntime.ACTOR_ID)
+                : runtime.goalShadowDiagnosticsSnapshot();
+    }
+
+    /** Runtime-only actual GOAL_AWARE evidence; never projected to formal UI. */
+    LaoWangGoalAwareDiagnosticsSnapshot getLaoWangGoalAwareDiagnostics() {
+        LaoWangRuntime runtime = laoWangRuntime;
+        return runtime == null
+                ? LaoWangGoalAwareDiagnosticsSnapshot.empty(LaoWangRuntime.ACTOR_ID)
+                : runtime.goalAwareDiagnosticsSnapshot(timeStep);
+    }
+
+    /** Runtime-only validation evidence; private actor state is not UI data. */
+    LaoWangRuntimeSupport.Snapshot getLaoWangRuntimeDiagnostics() {
+        LaoWangRuntime runtime = laoWangRuntime;
+        return runtime == null
+                ? LaoWangRuntimeSupport.empty(LaoWangRuntime.ACTOR_ID)
+                : runtime.diagnosticsSnapshot();
+    }
+
+    /** Package-local validation hook; it never exposes a second Trader/account. */
+    LaoWangRuntime getLaoWangRuntime() {
+        return laoWangRuntime;
+    }
+
+    /** Phase 2B feature flag; disabled by default and scoped to actor.kevin. */
+    public boolean isKevinGoalStrategyMigrationEnabled() {
+        return kevinGoalStrategyMigrationEnabled;
+    }
+
+    /** Returns the rollback-safe Kevin strategy mode. */
+    public KevinGoalStrategyMode getKevinGoalStrategyMode() {
+        return kevinGoalStrategyMode;
+    }
+
+    /** Returns the Kevin-only opt-in cadence profile; it is disabled by default. */
+    public KevinCadenceProfile getKevinCadenceProfile() {
+        return kevinCadenceProfile;
+    }
+
+    /** Enables/disables the Kevin-only Phase2B.3.2B candidate profile. */
+    public void setKevinCadenceProfile(KevinCadenceProfile profile) {
+        KevinCadenceProfile selected = java.util.Objects.requireNonNull(profile, "profile");
+        kevinCadenceProfile = selected;
+        KevinGoalCoordinator coordinator = kevinGoalCoordinator;
+        if (coordinator != null) coordinator.setCadenceProfile(selected);
+    }
+
+    public void setKevinCadenceCandidateEnabled(boolean enabled) {
+        setKevinCadenceProfile(enabled
+                ? KevinCadenceProfile.experimentalCandidate()
+                : KevinCadenceProfile.disabled());
+    }
+
+    public boolean isKevinCadenceCandidateEnabled() {
+        KevinGoalCoordinator coordinator = kevinGoalCoordinator;
+        return coordinator != null && coordinator.isCadenceCandidateEnabled();
+    }
+
+    /** Selects Legacy, Phase2B compatibility, or Phase2B.2 goal-aware execution for Kevin. */
+    public void setKevinGoalStrategyMode(KevinGoalStrategyMode mode) {
+        KevinGoalStrategyMode selected = java.util.Objects.requireNonNull(mode, "mode");
+        kevinGoalStrategyMode = selected;
+        kevinGoalStrategyMigrationEnabled = selected != KevinGoalStrategyMode.LEGACY;
+        KevinGoalCoordinator coordinator = kevinGoalCoordinator;
+        if (coordinator != null) coordinator.setStrategyMode(selected);
+    }
+
+    public void setKevinGoalStrategyMigrationEnabled(boolean enabled) {
+        setKevinGoalStrategyMode(enabled
+                ? KevinGoalStrategyMode.PHASE2B_COMPATIBILITY
+                : KevinGoalStrategyMode.LEGACY);
+    }
+
+    Optional<KevinGoalCoordinator> getKevinGoalCoordinator() {
+        return Optional.ofNullable(kevinGoalCoordinator);
+    }
+
+    /** Runtime-only diagnostics accessor for package-local validation tests. */
+    KevinGoalDiagnosticsSnapshot getKevinGoalDiagnostics() {
+        KevinGoalCoordinator coordinator = kevinGoalCoordinator;
+        if (coordinator == null || !kevinGoalStrategyMigrationEnabled) {
+            return KevinGoalDiagnosticsSnapshot.empty();
+        }
+        coordinator.recordGoalEndState(timeStep);
+        return coordinator.diagnosticsSnapshot();
+    }
+
+    public Optional<TransactionAttribution> getTransactionAttribution(String transactionId) {
+        return transactionAttributionIndex.find(transactionId);
+    }
+
+    public List<TransactionAttribution> getTransactionAttributions() {
+        return transactionAttributionIndex.all();
     }
 
     private static void runOnEdt(Runnable action) {

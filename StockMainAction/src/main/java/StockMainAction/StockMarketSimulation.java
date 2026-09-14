@@ -8,6 +8,9 @@ import StockMainAction.util.logging.MarketLogger;
 import StockMainAction.view.ControlView;
 import StockMainAction.view.MainView;
 import java.time.Clock;
+import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.Path;
 import javax.swing.*;
 
 /**
@@ -45,7 +48,7 @@ public class StockMarketSimulation {
                 logger.info("市場模型初始化完成", "APPLICATION_START");
 
                 // 2. 建立視圖 (View) - 用戶界面組件
-                MainView mainView = new MainView();
+                MainView mainView = new MainView(resolveProjectRoot());
                 ControlView controlView = new ControlView();
                 logger.info("界面視圖初始化完成", "APPLICATION_START");
 
@@ -74,5 +77,16 @@ public class StockMarketSimulation {
                         JOptionPane.ERROR_MESSAGE);
             }
         });
+    }
+
+    static Path resolveProjectRoot() {
+        try {
+            String configured = System.getProperty("pdcc.project.root");
+            if (configured == null || configured.isBlank()) return null;
+            Path candidate = Path.of(configured).toAbsolutePath().normalize();
+            return Files.isDirectory(candidate) ? candidate : null;
+        } catch (InvalidPathException | SecurityException ignored) {
+            return null;
+        }
     }
 }

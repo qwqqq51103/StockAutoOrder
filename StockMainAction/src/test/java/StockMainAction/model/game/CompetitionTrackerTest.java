@@ -19,6 +19,20 @@ public class CompetitionTrackerTest {
         assertTrue(standings.stream().filter(CompetitionStanding::human).findFirst().orElseThrow().maxDrawdownPct() >= 10.0);
     }
 
+    @Test
+    public void stableNamedIdentityDoesNotCollideWithLegacyTraderType() {
+        CompetitionTracker tracker = new CompetitionTracker();
+        List<CompetitionStanding> standings = tracker.update(List.of(
+                new TraderSnapshot("RETAIL_INVESTOR", "散戶", 1100, 0, 0, 0,
+                        1100, 10, "", "actor.kevin", "Kevin"),
+                new TraderSnapshot("RETAIL_INVESTOR", "散戶", 1000, 0, 0, 0,
+                        1000, 0, "")));
+
+        assertEquals(2, standings.size());
+        assertTrue(standings.stream().anyMatch(value -> "Kevin".equals(value.traderId())));
+        assertTrue(standings.stream().anyMatch(value -> "RETAIL_INVESTOR".equals(value.traderId())));
+    }
+
     private static TraderSnapshot snapshot(String id, String role, double assets, double pct) {
         return new TraderSnapshot(id, role, assets, 0, 0, 0, assets, pct, "");
     }

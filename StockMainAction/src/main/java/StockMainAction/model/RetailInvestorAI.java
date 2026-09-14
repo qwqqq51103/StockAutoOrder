@@ -12,6 +12,7 @@ import StockMainAction.model.bot.MarketSnapshot;
 import StockMainAction.model.bot.BotRiskManager;
 import StockMainAction.model.strategy.OrderIntent;
 import StockMainAction.model.strategy.OrderAgeTracker;
+import StockMainAction.model.strategy.StrategyExecutionResult;
 import java.util.Random;
 import java.time.Clock;
 import java.text.DecimalFormat;
@@ -1242,8 +1243,8 @@ public class RetailInvestorAI implements Trader {
     }
 
     /** Executes a validated machine intent through the same risk and order pipeline as every other trader. */
-    public boolean executeBotDecision(BotDecision decision, MarketSnapshot snapshot) {
-        if (decision == null || snapshot == null) return false;
+    public boolean prepareBotExecution(MarketSnapshot snapshot) {
+        if (snapshot == null) return false;
         if (orderBook == null && model != null && model.getOrderBook() != null && model.getStock() != null) {
             bindTradingContext(model.getOrderBook(), model.getStock());
         }
@@ -1255,8 +1256,44 @@ public class RetailInvestorAI implements Trader {
         }
         if (snapshot.openOrderCount() >= 3) {
             refreshOwnOrders();
-            return true;
+            return false;
         }
+        return true;
+    }
+
+    /**
+     * Executes an already converted intent through the existing Trader pipeline.
+     * The caller must invoke {@link #prepareBotExecution(MarketSnapshot)} once
+     * before this method; this method never runs the legacy decision conversion.
+     */
+    public StrategyExecutionResult executePreparedIntent(OrderIntent intent, MarketSnapshot snapshot) {
+        if (intent == null) {
+            return new StrategyExecutionResult(false, null, null, "intent 不可為 null");
+        }
+        if (snapshot == null) {
+            return new StrategyExecutionResult(false, null, null, "snapshot 不可為 null");
+        }
+        if (orderBook == null && model != null && model.getOrderBook() != null && model.getStock() != null) {
+            bindTradingContext(model.getOrderBook(), model.getStock());
+        }
+        if (orderBook == null) {
+            return new StrategyExecutionResult(false, null, null, "OrderBook 尚未綁定");
+        }
+        StrategyExecutionResult result = executeIntent(orderBook, intent);
+        if (result.accepted() && intent.type() == OrderType.LIMIT && result.submission() != null) {
+            trackOrderCreation(result.submission().orderId());
+            botOrderTicks.put(result.submission().orderId(), snapshot.tick());
+        }
+        botExecutionStatus = result.accepted()
+                ? intent.side() + " " + intent.quantity() + "股：" + intent.reason()
+                : "委託未接受：" + result.failureReason();
+        return result;
+    }
+
+    /** Executes a validated machine decision through the existing intent pipeline. */
+    public boolean executeBotDecision(BotDecision decision, MarketSnapshot snapshot) {
+        if (decision == null || snapshot == null) return false;
+        if (!prepareBotExecution(snapshot)) return orderBook != null;
         botExecutionStatus = decision.reason();
         if (decision.action() == BotDecision.Action.HOLD || decision.confidence() < 0.20) return true;
 

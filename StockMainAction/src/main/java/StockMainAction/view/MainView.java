@@ -5,6 +5,7 @@ package StockMainAction.view;
 import StockMainAction.model.core.OrderBook;
 import StockMainAction.model.core.Transaction;
 import StockMainAction.model.StockMarketModel;
+import StockMainAction.devtools.workflow.integration.ControlCenterLauncher;
 import StockMainAction.model.strategy.CandlePatternAnalyzer;
 import StockMainAction.util.logging.LogViewerWindow;
 import StockMainAction.util.logging.MarketLogger;
@@ -95,6 +96,7 @@ import java.text.DecimalFormat;
 import java.text.NumberFormat;
 import java.util.Date;
 import java.util.concurrent.atomic.AtomicReference;
+import java.nio.file.Path;
 // [UI] 內外盤分析大圖
 import javax.swing.border.EmptyBorder;
 
@@ -435,6 +437,7 @@ public class MainView extends JFrame {
     // 儲存最後一次更新的時間步長
     private int lastTimeStep = -1;
     private boolean isDarkTheme = false;  // 預設為明亮主題
+    private final Path pdccProjectRoot;
 
     private final int maxDataPoints = 100; // 限制圖表數據點數量
     // 新增：K線與成交量最大保留數，避免無限增長
@@ -446,6 +449,14 @@ public class MainView extends JFrame {
      * 構造函數
      */
     public MainView() {
+        this(null);
+    }
+
+    /**
+     * 建立主視圖；PDCC Project root 由 application bootstrap 明確注入。
+     */
+    public MainView(Path pdccProjectRoot) {
+        this.pdccProjectRoot = pdccProjectRoot == null ? null : pdccProjectRoot.toAbsolutePath().normalize();
         // [UI] FlatLaf / Fallback + 全域字型
         setupLookAndFeelAndFonts();
         initializeChartData();
@@ -630,6 +641,19 @@ public class MainView extends JFrame {
         JMenuItem openSettingsItem = new JMenuItem("參數設定");
         openSettingsItem.addActionListener(e -> selectMainTab("參數設定"));
         toolsMenu.add(openSettingsItem);
+
+        JMenuItem openPdccItem = new JMenuItem("Project Development Control Center");
+        openPdccItem.addActionListener(e -> {
+            if (pdccProjectRoot == null) {
+                JOptionPane.showMessageDialog(this,
+                        "PDCC Project root 尚未由 application launcher 注入。",
+                        "PDCC", JOptionPane.WARNING_MESSAGE);
+            } else {
+                ControlCenterLauncher.open(this, pdccProjectRoot);
+            }
+        });
+        toolsMenu.addSeparator();
+        toolsMenu.add(openPdccItem);
 
         // （移除）視窗範圍與顯示控制
 
@@ -3167,7 +3191,7 @@ public class MainView extends JFrame {
             for (StockMainAction.model.StockMarketModel.TraderSnapshot s : snapshots) {
                 if (s == null) continue;
                 traderInfoTableModel.addRow(new Object[]{
-                    s.traderType,
+                    participantDisplayName(s),
                     s.role,
                     s.availableFunds,
                     s.frozenFunds,
@@ -3179,6 +3203,13 @@ public class MainView extends JFrame {
                 });
             }
         });
+    }
+
+    static String participantDisplayName(
+            StockMainAction.model.StockMarketModel.TraderSnapshot snapshot) {
+        if (snapshot == null) return "";
+        return snapshot.publicDisplayName == null || snapshot.publicDisplayName.isBlank()
+                ? snapshot.traderType : snapshot.publicDisplayName;
     }
 
     // 新增：更新散戶損益圖（將所有散戶匯入到同一個分類圖）

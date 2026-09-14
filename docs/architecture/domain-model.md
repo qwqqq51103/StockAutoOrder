@@ -92,11 +92,11 @@ CareerState 包住多個 TradingDayState、玩家和重要 NPC 的跨日狀態�
 | AgentIdentity | traderID、displayName、traderType | 只有技術識別，需加入穩定具名角色 |
 | PersonalityProfile | RetailInvestorAI profile、BotPersonality、InstitutionalTraderAI.Type | 部分存在，尚未統一 |
 | Portfolio | UserAccount → AccountLedger | 帳務核心可重用，需建立領域 facade |
-| AgentGoal | MainForce Phase、targetPrice、BotDecision | 語意混合，需拆出 Goal |
+| AgentGoal | `model/agent/AgentGoal`、`GoalState`、`GoalProgress`；Phase 2B 由 `KevinGoalCoordinator` 擁有 | Kevin 已有 immutable Goal 與生命週期；其他角色仍是 Gap |
 | Belief | BotSignalEngine／AdaptiveBotStrategy 暫存訊號 | 非持久且偏市場訊號，不是角色信念 |
 | Memory | cooldown、peak、realizedPnl 等局部欄位 | 不是可研究的記憶模型 |
 | Relationship | 尚無正式類別 | Gap |
-| ExecutionStrategy | model/strategy、各 AI makeDecision | 部分存在，需與 Goal 解耦 |
+| ExecutionStrategy | `model/strategy/ExecutionStrategy`、`ExecutionProposal`、`LegacyRetailExecutionStrategy` | Kevin 已將 legacy strategy 包在 Goal 邊界後，仍沿用既有執行管線 |
 | OrderIntent | model/strategy/OrderIntent | 可作為遷移入口 |
 | Order | core/Order、OrderBook | 正式撮合核心，優先保留 |
 | MarketEvent | ScenarioEventEngine.Frame、MarketEventDefinition | 有事件生命周期雛形，需拆 World Event／News |
@@ -108,6 +108,114 @@ CareerState 包住多個 TradingDayState、玩家和重要 NPC 的跨日狀態�
 | MarketAttention | 尚無正式類別 | Gap |
 | CareerState | 尚無正式持久化 aggregate | Gap |
 | TradingDayState | timeStep、SimulationSpeed | 只有 tick 及速度，尚無交易日 phase |
+
+## 5.1 Phase 2B Kevin 實際切片
+
+`actor.kevin` 的目前流程如下：
+
+`KevinGoalCoordinator` 先以既有 `AccountSnapshot` 與 `MarketSnapshot` 建立／協調 `AgentGoal`，再呼叫既有 `BotStrategy` 一次；`LegacyRetailExecutionStrategy` 將方向檢查結果封裝為 `ExecutionProposal`，並由 `BotDecisionToOrderIntentAdapter` 產生零到一筆既有 `OrderIntent`。接著由原本的 `RetailInvestorAI.executePreparedIntent` 進入 `Trader` 的標準風控與 `IntentExecutor`，最後交給同一個 `OrderBook` 與 `AccountLedger`。
+
+Goal progress 只在 `StockMarketModel` 完成 `OrderBook.processOrders` 後，從 Kevin 原有帳戶的 `AccountSnapshot.totalStocks()` 評估；提交、凍結、未成交、取消或拒絕不會直接完成 Goal。一般反向決策被 Goal 阻擋；帶有結構化 `RISK_OVERRIDE` 的防禦性決策會先令 Goal `PAUSED`，再提交既有意圖。
+
+此切片的 `ExecutionContext` 只攜帶 Kevin 自身的 snapshot、Goal、設定、目前事件效果、自己的 pending buy 數量與唯讀價格規則，不攜帶 `OrderBook` 或任何帳戶變更 handle，也不包含其他角色私有資料或未來事件。功能開關預設為關閉，未啟用時既有零售路徑保持原狀。
+
+## 5.2 Kevin Goal-aware V1 freeze
+
+Phase 2B 的 Kevin vertical slice 已完成 V1 activation decision，接受的 profile 為 V2。這是 Kevin 的 approved behavior profile，不是整個產品的預設策略。
+
+V2 的 opt-in cadence 參數為 tactical re-check 2 ticks、trade cooldown fallback 3 ticks、rejection backoff 3 ticks。Global default 仍為 LEGACY，因此沒有 opt-in 的 Kevin、其他 Retail、MainForce、法人與噪音交易者不會繼承 V2。
+
+新 path 的 canonical domain flow 是：
+
+Goal + TacticalAssessment + RiskRecoveryPolicy → GoalAwareRetailExecutionStrategy → ExecutionProposal → OrderIntent
+
+其中 BotDecision 仍是 legacy producer 的輸入格式，由 adapter 正規化成 TacticalAssessment；GoalDirectionCompatibility 不再負責新 path 的 normal-decision engine，只供 Phase2B compatibility mode。WAIT 不產生 intent，也不代表 accepted trade；HOLD 則代表沒有 actionable 或 executable proposal。
+
+Risk recovery 由 RiskRecoveryPolicy 擁有評估責任，KevinGoalCoordinator 擁有 Goal 的 PAUSED／resume lifecycle。max-pause 不改 GoalType、不自動 resume、不將 BUILD_POSITION 改成 REDUCE_POSITION；只保留 bounded defensive maintenance 與可追蹤的 fallback state。
+
+Goal progress 仍只讀取 settled holdings；任何真正的 matching、price mutation、cash／inventory mutation 都必須回到唯一的 OrderBook、UserAccount 與 AccountLedger。Goal、Tactical、Risk 與 cadence diagnostics 仍屬 model／validation boundary，不投影到正式 UI。
+
+## 5.3 Lao Wang V1 activation freeze
+
+Phase 2B.4F.4 已接受 Lao Wang 的 actor-scoped V1 profile。這是第二個通過正式 gate 的
+Retail personality，與已 frozen 的 Kevin，以及已 accepted 的 Black Shark institutional
+family，共同提供 common named-agent runtime 的受控 reuse evidence；不代表所有角色都已
+完成 migration。
+
+Lao Wang 的正式 runtime composition 為：
+
+`Goal + TacticalAssessment + Risk → GoalAwareRetailExecutionStrategy → ExecutionProposal → OrderIntent`
+
+其 actor-private lifecycle contract 固定保存 thesis invalidation、expiry、meaningful
+settled progress、pressure decay、same-direction cooldown 與 structured termination reason。
+WAIT 表示 Goal 仍有效但目前方向不適合執行；HOLD 表示沒有可執行 proposal 或不可執行；
+ALLOWED 才能通過既有 execution gateway。詳細 frozen parameters 與 activation evidence
+分別見：
+
+- `docs/architecture/lao-wang-v1-behavior-contract.md`
+- `docs/implementation/phase-2b4f4-lao-wang-v1-activation-report.md`
+
+Global／startup default 仍為 `LEGACY`。Career projection 不能讀取 Lao Wang 的 Goal、
+tactical、risk、termination evidence 或 private diagnostics；其他 Retail 不會因這次
+acceptance 自動繼承 Lao Wang policy。
+
+## 5.4 Phase 2B.4G Institutional family mapping
+
+`actor.yongsheng_investment` 是 `InstitutionalTraderAI(Type.INVESTMENT_TRUST)` 的
+named-agent composition，不是第二個法人模型。其 stable identity、legacy event binding、
+profile、Account snapshot 與 own open orders 透過 `InstitutionalRuntimeInput` 進入
+`InstitutionalRuntime`；Goal、Tactical、Risk 與 ExecutionProposal 只存在於 private
+runtime／validation boundary。
+
+目前已被程式與 fixed-seed evidence 證明的 Institutional common mapping：
+
+| Domain concept | Current implementation | Ownership / boundary |
+|---|---|---|
+| Identity | `ImportantActorRegistry` + `NamedAgentAdapter` | stable id `actor.yongsheng_investment`；legacy `INVESTMENT_TRUST_1` |
+| Tactical | `InstitutionalDecisionSource` → `InstitutionalTacticalPolicyAdapter` → `TacticalAssessment` | actor-owned source；不提交、不改帳務 |
+| Goal | `InstitutionalGoalPolicyAdapter` → `BUILD_POSITION`／`REDUCE_POSITION` | runtime lifecycle；progress 只讀 settled holdings |
+| Risk | `InstitutionalRiskPolicyAdapter` | invalid quote／cash／stocks feasibility；不採 Kevin recovery |
+| Execution | `InstitutionalExecutionStrategy` → `ExecutionProposal` → `OrderIntent` | existing Trader gateway；不直接呼叫 matching |
+| Cadence | `InstitutionalLegacyCadenceAdapter` | actor-owned cooldown、stale cancellation、same RNG |
+| Settlement | `NamedAgentSettlementObserver` + existing account/order pipeline | OrderBook／AccountLedger 是唯一 truth |
+| Visibility | `InstitutionalRuntimeSupport` package-local diagnostics | Career／正式 UI 不收 private state |
+
+WAIT 代表 Goal 仍有效且 tactical evidence 有意義但方向不適合；HOLD 代表沒有 actionable
+或 executable proposal、resource blocked 或 no-op；兩者都不產生 OrderIntent。這是
+execution disposition，不是把 `GoalDirectionCompatibility` 的 legacy 字串換名。
+
+未由本 phase 證明的 domain 仍是 Gap：Institutional Belief、Memory、Relationship、跨日
+Persistence、dealer quote／cancel-replace、林國雄與 Alpha Trading semantics。Phase2B closure
+不把這些未完成概念寫成既有功能。
+
+## 5.5 Phase 2C.1 Belief foundation contract
+
+Phase2C.1 將 Belief 定義為 actor-private、可錯誤、bounded、deterministic 的 current
+inference；不把 BotSignalEngine 或 AdaptiveBotStrategy 的暫存分數直接升格為 Belief。
+正式 domain chain 是：
+
+ActorObservation → EvidenceExtractor → ActorBeliefState → BeliefView
+
+ActorObservation 由 public market／trade flow／redacted order book／delivered event-news
+與 own account／own order projection 組成，不攜帶 StockMarketModel、OrderBook、
+其他 account 或未送出的 order。Belief state 由 actor stable ID 擁有，Goal 後續只能讀
+immutable BeliefView；Belief 不直接建立 Goal、OrderIntent 或成交。
+
+Belief proposition 使用 BeliefSubject + BeliefProposition 作為 key，支援 MARKET、
+SECURITY、SELF、PLAYER、NAMED_ACTOR、EVENT、LIQUIDITY；stance 與 non-negative confidence
+分離，missing proposition 是 UNKNOWN。Contradiction 透過 bounded signed support、
+stance transition 與 deterministic tick decay 修正，不刪除重建 state，也不宣稱 Bayesian
+correctness。
+
+Phase2C.1 沒有新增 production Java class，也沒有接入 Kevin、老王、Black Shark、永盛或
+其他 actor。實作前的 P1 prerequisites、rollback、Career／Sandbox boundary 與 future
+Memory／Relationship seams 見：
+
+- docs/architecture/belief-foundation-contract.md
+- docs/architecture/belief-domain-model.md
+- docs/architecture/belief-information-boundary.md
+- docs/architecture/adr-belief-state-ownership.md
+- docs/architecture/phase-2c1-belief-gap-audit.md
 
 ## 6. 模型驗收原則
 

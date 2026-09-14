@@ -25,6 +25,8 @@ public class AdaptiveBotStrategy implements BotStrategy {
     private int previousStocks;
     private double peakEquity;
     private int cooldownUntilTick;
+    private CooldownCommitMode cooldownCommitMode = CooldownCommitMode.LEGACY_SOURCE_DECISION;
+    private int lastSuggestedTradeCooldownTicks;
     private int riskPauseStarted = -1;
     private int lastInventoryChangeTick;
     private boolean inventoryObserved;
@@ -60,6 +62,7 @@ public class AdaptiveBotStrategy implements BotStrategy {
 
     @Override
     public synchronized BotDecision decide(MarketSnapshot snapshot, boolean aggressiveOpportunity) {
+        lastSuggestedTradeCooldownTicks = 0;
         if (snapshot == null || snapshot.price() <= 0.0 || !Double.isFinite(snapshot.price())) {
             return BotDecision.hold("market price unavailable");
         }
@@ -87,7 +90,8 @@ public class AdaptiveBotStrategy implements BotStrategy {
             cooldownUntilTick = snapshot.tick();
         }
 
-        if (snapshot.tick() < cooldownUntilTick) {
+        if (cooldownCommitMode == CooldownCommitMode.LEGACY_SOURCE_DECISION
+                && snapshot.tick() < cooldownUntilTick) {
             remember(snapshot, arm, features.regime(), BotDecision.Action.HOLD);
             status = "風控冷卻，剩餘 " + (cooldownUntilTick - snapshot.tick()) + " ticks";
             return BotDecision.hold(status);
@@ -119,13 +123,16 @@ public class AdaptiveBotStrategy implements BotStrategy {
             int baseCooldown = Math.max(settings.minTradeWaitTicks(),
                     features.regime() == MarketRegime.HIGH_VOLATILITY ? 4 : 2);
             int lossUnits = (int) Math.floor(drawdown / 0.01);
-            cooldownUntilTick = snapshot.tick() + Math.max(settings.minTradeWaitTicks(),
+            int cooldownTicks = Math.max(settings.minTradeWaitTicks(),
                     Math.min(activity.maxCooldownTicks(),
                             baseCooldown + lossUnits * settings.lossCooldownPerLoss()));
             if (eventEffect.active() && eventEffect.impact().activity() > 0) {
-                int wait = cooldownUntilTick - snapshot.tick();
-                cooldownUntilTick = snapshot.tick() + Math.max(settings.minTradeWaitTicks(),
-                        (int)Math.ceil(wait / eventEffect.impact().activity()));
+                cooldownTicks = Math.max(settings.minTradeWaitTicks(),
+                        (int)Math.ceil(cooldownTicks / eventEffect.impact().activity()));
+            }
+            lastSuggestedTradeCooldownTicks = cooldownTicks;
+            if (cooldownCommitMode == CooldownCommitMode.LEGACY_SOURCE_DECISION) {
+                cooldownUntilTick = snapshot.tick() + cooldownTicks;
             }
         }
         remember(snapshot, arm, features.regime(), decision.action());
@@ -135,6 +142,30 @@ public class AdaptiveBotStrategy implements BotStrategy {
     }
 
     public synchronized String status() { return status; }
+
+    /** Kevin-only opt-in seam; the default source cadence remains unchanged. */
+    @Override
+    public synchronized void configureCooldownCommitMode(CooldownCommitMode mode) {
+        CooldownCommitMode selected = mode == null
+                ? CooldownCommitMode.LEGACY_SOURCE_DECISION : mode;
+        if (selected != cooldownCommitMode) {
+            cooldownCommitMode = selected;
+            // A mode switch is an explicit runtime reset. Do not carry a
+            // legacy source deadline into the external candidate, or vice versa.
+            cooldownUntilTick = 0;
+            lastSuggestedTradeCooldownTicks = 0;
+        }
+    }
+
+    @Override
+    public synchronized int suggestedTradeCooldownTicks() {
+        return lastSuggestedTradeCooldownTicks;
+    }
+
+    @Override
+    public synchronized int committedCooldownUntilTick() {
+        return Math.max(0, cooldownUntilTick);
+    }
 
     private BotRiskManager.RiskPlan applyEventRisk(BotRiskManager.RiskPlan base, MarketSnapshot s, double drawdown) {
         var effect = eventEffect;
@@ -169,7 +200,10 @@ public class AdaptiveBotStrategy implements BotStrategy {
     @Override
     public synchronized boolean canTakeOpportunity(MarketSnapshot s) {
         if (eventEffect.active() || s == null || !Double.isFinite(s.price()) || s.price() <= 0 || s.equity() <= 0
-                || s.tick() < 20 || s.tick() < cooldownUntilTick || riskPauseStarted >= 0
+                || s.tick() < 20
+                || (cooldownCommitMode == CooldownCommitMode.LEGACY_SOURCE_DECISION
+                        && s.tick() < cooldownUntilTick)
+                || riskPauseStarted >= 0
                 || s.openOrderCount() != 0 || s.bestBid() <= 0 || s.bestAsk() <= 0
                 || (long) s.bidVolume() + s.askVolume() < 20
                 || s.spreadRatio() > 0.02

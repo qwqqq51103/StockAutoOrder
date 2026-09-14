@@ -8,9 +8,20 @@ public record BotDecision(
         double quantityRatio,
         int priceOffsetTicks,
         double confidence,
-        String reason) {
+        String reason,
+        RiskDisposition riskDisposition) {
 
     public enum Action { BUY, SELL, HOLD }
+
+    /** Structured risk semantics used by the Goal direction boundary. */
+    public enum RiskDisposition { NORMAL, RISK_OVERRIDE }
+
+    /** Backward-compatible constructor for existing strategies and callers. */
+    public BotDecision(Action action, OrderType orderType, double quantityRatio,
+            int priceOffsetTicks, double confidence, String reason) {
+        this(action, orderType, quantityRatio, priceOffsetTicks, confidence, reason,
+                RiskDisposition.NORMAL);
+    }
 
     public BotDecision {
         action = action == null ? Action.HOLD : action;
@@ -20,6 +31,7 @@ public record BotDecision(
         confidence = finiteClamp(confidence, 0.0, 1.0);
         reason = reason == null ? "" : reason.strip();
         if (reason.length() > 240) reason = reason.substring(0, 240);
+        riskDisposition = riskDisposition == null ? RiskDisposition.NORMAL : riskDisposition;
         if (action == Action.HOLD) quantityRatio = 0.0;
     }
 

@@ -9,6 +9,16 @@ public final class BotRiskManager {
     private static final double BASE_POSITION_RATIO = 0.04;
     private static final double MAX_SESSION_DRAWDOWN = 0.12;
 
+    /**
+     * Exposes the legacy target baseline to the Kevin Goal policy without
+     * changing the existing risk-plan behavior.
+     */
+    public static double legacyTargetPositionRatio(BotPersonality personality) {
+        double multiplier = personality == null ? 1.0 : personality.riskMultiplier();
+        return clamp(BASE_POSITION_RATIO * multiplier,
+                MIN_TARGET_POSITION_RATIO, MAX_TARGET_POSITION_RATIO);
+    }
+
     public RiskPlan plan(double score, MarketSnapshot s, BotMarketFeatures f,
             BotPersonality personality, double drawdown) {
         return plan(score, s, f, personality, drawdown, 0, RetailBotConfig.defaults());

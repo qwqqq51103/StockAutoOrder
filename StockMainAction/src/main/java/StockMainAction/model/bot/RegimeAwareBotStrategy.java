@@ -25,4 +25,19 @@ public final class RegimeAwareBotStrategy implements BotStrategy {
     @Override public void configureEvent(StockMainAction.model.game.MarketEventDefinition.Effect effect) { delegate.configureEvent(effect); }
     @Override
     public boolean canTakeOpportunity(MarketSnapshot snapshot) { return delegate.canTakeOpportunity(snapshot); }
+
+    @Override
+    public void configureCooldownCommitMode(CooldownCommitMode mode) {
+        delegate.configureCooldownCommitMode(mode);
+    }
+
+    @Override
+    public int suggestedTradeCooldownTicks() {
+        return delegate.suggestedTradeCooldownTicks();
+    }
+
+    @Override
+    public int committedCooldownUntilTick() {
+        return delegate.committedCooldownUntilTick();
+    }
 }
