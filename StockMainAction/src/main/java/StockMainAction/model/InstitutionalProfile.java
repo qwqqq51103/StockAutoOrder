@@ -24,10 +24,15 @@ public record InstitutionalProfile(
     }
 
     public static InstitutionalProfile from(InstitutionalTraderAI.Type type) {
+        throw new IllegalStateException("Institutional strategy profile is not publicly available");
+    }
+
+    static InstitutionalProfile forDecisionEngine(InstitutionalTraderAI.Type type) {
         Objects.requireNonNull(type, "type");
         return new InstitutionalProfile(
-                type.code(), type.baseCooldown(), type.maxPosition(),
-                type.minCashRatio(), type.maxCashRatio(), type.trendWeight(),
-                type.meanWeight(), type.patternWeight(), type.maxQuantity());
+                type.code(), type.configuredBaseCooldown(), type.configuredMaxPosition(),
+                type.configuredMinCashRatio(), type.configuredMaxCashRatio(),
+                type.configuredTrendWeight(), type.configuredMeanWeight(),
+                type.configuredPatternWeight(), type.configuredMaxQuantity());
     }
 }

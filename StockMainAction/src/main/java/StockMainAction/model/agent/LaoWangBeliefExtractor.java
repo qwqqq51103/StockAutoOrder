@@ -7,6 +7,7 @@ import StockMainAction.model.belief.Evidence;
 import StockMainAction.model.belief.EvidenceCategory;
 import StockMainAction.model.belief.EvidenceDirection;
 import StockMainAction.model.belief.EvidenceSource;
+import StockMainAction.model.belief.PublicMarketDepthObservation;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -18,6 +19,15 @@ public final class LaoWangBeliefExtractor {
     private static final BeliefSubject MARKET = BeliefSubject.market();
 
     public List<Evidence> extract(ActorObservation observation) {
+        return extract(observation, LaoWangPressurePolicy.ORDER_VOLUME_V1);
+    }
+
+    public List<Evidence> extractDepthV2(ActorObservation observation) {
+        return extract(observation, LaoWangPressurePolicy.PRICE_LEVEL_DEPTH_V2);
+    }
+
+    private List<Evidence> extract(
+            ActorObservation observation, LaoWangPressurePolicy pressurePolicy) {
         if (observation == null) return List.of();
         long tick = observation.tick();
         var market = observation.publicMarket();
@@ -43,15 +53,21 @@ public final class LaoWangBeliefExtractor {
                     EvidenceDirection.SUPPORT, clamp(0.25 + Math.abs(trend)), "price_action.exhaustion");
         }
 
-        double imbalance = derived.orderBookImbalance();
-        if (imbalance > 0.18) {
-            add(evidence, LaoWangBeliefVocabulary.BUYING_PRESSURE_STRENGTHENING, tick,
-                    EvidenceCategory.ORDER_BOOK, EvidenceSource.PUBLIC_ORDER_BOOK,
-                    EvidenceDirection.SUPPORT, clamp(Math.abs(imbalance) * 1.5), "order_book.buy_pressure");
-        } else if (imbalance < -0.18) {
-            add(evidence, LaoWangBeliefVocabulary.SELLING_PRESSURE_STRENGTHENING, tick,
-                    EvidenceCategory.ORDER_BOOK, EvidenceSource.PUBLIC_ORDER_BOOK,
-                    EvidenceDirection.SUPPORT, clamp(Math.abs(imbalance) * 1.5), "order_book.sell_pressure");
+        if (pressurePolicy == LaoWangPressurePolicy.ORDER_VOLUME_V1) {
+            double imbalance = derived.orderBookImbalance();
+            if (imbalance > 0.18) {
+                add(evidence, LaoWangBeliefVocabulary.BUYING_PRESSURE_STRENGTHENING, tick,
+                        EvidenceCategory.ORDER_BOOK, EvidenceSource.PUBLIC_ORDER_BOOK,
+                        EvidenceDirection.SUPPORT, clamp(Math.abs(imbalance) * 1.5),
+                        "order_book.buy_pressure");
+            } else if (imbalance < -0.18) {
+                add(evidence, LaoWangBeliefVocabulary.SELLING_PRESSURE_STRENGTHENING, tick,
+                        EvidenceCategory.ORDER_BOOK, EvidenceSource.PUBLIC_ORDER_BOOK,
+                        EvidenceDirection.SUPPORT, clamp(Math.abs(imbalance) * 1.5),
+                        "order_book.sell_pressure");
+            }
+        } else {
+            addDepthPressure(evidence, observation.publicMarketDepth(), tick);
         }
 
         double depth = Math.max(0.0, book.bidVolume() + (double) book.askVolume());
@@ -63,6 +79,42 @@ public final class LaoWangBeliefExtractor {
                     EvidenceDirection.SUPPORT, strength, "liquidity.spread_depth");
         }
         return List.copyOf(evidence);
+    }
+
+    private static void addDepthPressure(
+            List<Evidence> target, PublicMarketDepthObservation depth, long tick) {
+        if (depth == null
+                || depth.bids().availability() != PublicMarketDepthObservation.Availability.AVAILABLE
+                || depth.asks().availability() != PublicMarketDepthObservation.Availability.AVAILABLE
+                || depth.bids().levels().isEmpty()
+                || depth.asks().levels().isEmpty()) {
+            return;
+        }
+        double bidVolume = totalDepth(depth.bids());
+        double askVolume = totalDepth(depth.asks());
+        double total = bidVolume + askVolume;
+        if (!(total > 0.0) || !Double.isFinite(total)) return;
+        double imbalance = (bidVolume - askVolume) / total;
+        if (!Double.isFinite(imbalance) || imbalance == 0.0) return;
+        if (imbalance > 0.0) {
+            add(target, LaoWangBeliefVocabulary.BID_DEPTH_DOMINANT_V2, tick,
+                    EvidenceCategory.ORDER_BOOK, EvidenceSource.PUBLIC_ORDER_BOOK,
+                    EvidenceDirection.SUPPORT, Math.abs(imbalance),
+                    "order_book.depth5.bid_dominant.v2");
+        } else {
+            add(target, LaoWangBeliefVocabulary.ASK_DEPTH_DOMINANT_V2, tick,
+                    EvidenceCategory.ORDER_BOOK, EvidenceSource.PUBLIC_ORDER_BOOK,
+                    EvidenceDirection.SUPPORT, Math.abs(imbalance),
+                    "order_book.depth5.ask_dominant.v2");
+        }
+    }
+
+    private static double totalDepth(PublicMarketDepthObservation.SideDepth side) {
+        double total = 0.0;
+        for (PublicMarketDepthObservation.Level level : side.levels()) {
+            total += level.remainingVolume();
+        }
+        return total;
     }
 
     private static void add(List<Evidence> target, StockMainAction.model.belief.BeliefProposition proposition,

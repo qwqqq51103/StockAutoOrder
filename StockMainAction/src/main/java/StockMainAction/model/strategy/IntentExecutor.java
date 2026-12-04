@@ -1,7 +1,6 @@
 package StockMainAction.model.strategy;
 
 import StockMainAction.model.core.ExecutionResult;
-import StockMainAction.model.core.Order;
 import StockMainAction.model.core.OrderBook;
 import StockMainAction.model.core.OrderSide;
 import StockMainAction.model.core.OrderSubmissionResult;
@@ -18,12 +17,12 @@ public final class IntentExecutor {
                     ? book.submitFokBuyOrderResult(intent.price(), intent.quantity(), trader)
                     : book.submitFokSellOrderResult(intent.price(), intent.quantity(), trader));
             case LIMIT -> {
-                Order order = intent.side() == OrderSide.BUY
-                        ? Order.createLimitBuyOrder(intent.price(), intent.quantity(), trader)
-                        : Order.createLimitSellOrder(intent.price(), intent.quantity(), trader);
+                OrderBook worldBook = java.util.Objects.requireNonNull(book, "book");
+                var order = worldBook.createLimitOrder(
+                        intent.side(), intent.price(), intent.quantity(), trader);
                 OrderSubmissionResult submission = intent.side() == OrderSide.BUY
-                        ? book.submitBuyOrderResult(order, intent.price())
-                        : book.submitSellOrderResult(order, intent.price());
+                        ? worldBook.submitBuyOrderResult(order, intent.price())
+                        : worldBook.submitSellOrderResult(order, intent.price());
                 yield new StrategyExecutionResult(submission.accepted(), submission, null,
                         submission.failureReason());
             }

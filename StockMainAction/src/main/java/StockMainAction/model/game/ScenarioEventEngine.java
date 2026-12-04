@@ -1,10 +1,12 @@
 package StockMainAction.model.game;
 
 import java.util.*;
+import StockMainAction.model.random.DeterministicRandom;
+import StockMainAction.model.random.StatefulRandom;
 import static StockMainAction.model.game.MarketEventDefinition.*;
 
 public final class ScenarioEventEngine {
-    private final Random random;
+    private final DeterministicRandom random;
     private final LinkedHashMap<String, MarketEventDefinition> definitions = new LinkedHashMap<>();
     private final Deque<String> history = new ArrayDeque<>();
     private boolean automatic = true;
@@ -14,10 +16,25 @@ public final class ScenarioEventEngine {
     private Frame active;
     private String requested;
     private boolean cancelRequested;
+    private Runnable restoreMutationGuard = () -> { };
+    private boolean restoreMutationGuardBound;
 
     public ScenarioEventEngine(long seed) {
-        this.random = new Random(seed ^ 0x5DEECE66DL);
+        this.random = new DeterministicRandom(seed ^ 0x5DEECE66DL);
         MarketEventCatalog.defaults().forEach(d -> definitions.put(d.id(), d));
+    }
+
+    public synchronized void bindRestoreMutationGuard(Runnable guard) {
+        if (restoreMutationGuardBound) {
+            throw new IllegalStateException("scenario event restore guard is already bound");
+        }
+        restoreMutationGuard = Objects.requireNonNull(guard, "guard");
+        restoreMutationGuardBound = true;
+    }
+
+    /** Returns the single event-owned gameplay stream; no copy or draw is made. */
+    public StatefulRandom gameplayRandom() {
+        return random;
     }
 
     public synchronized List<MarketEventDefinition> definitions() { return List.copyOf(definitions.values()); }
@@ -46,6 +63,67 @@ public final class ScenarioEventEngine {
         if (cancelRequested) return "等待下一 tick 結束事件";
         if (requested != null) return "等待下一 tick 觸發：" + definitions.get(requested).title();
         return active == null ? "尚無作用中的事件" : active.description();
+    }
+
+    /** Pure event-state capture. Event RNG remains owned by the RNG registry. */
+    public synchronized State captureState() {
+        return new State(
+                List.copyOf(definitions.values()),
+                List.copyOf(history),
+                automatic,
+                intervalTicks,
+                lastStart,
+                sequence,
+                active,
+                requested,
+                cancelRequested);
+    }
+
+    /**
+     * Restore-only event seam.  It replaces the lifecycle frame and
+     * configuration directly; it never advances the engine or consumes the
+     * event-owned random stream.
+     */
+    public synchronized void restoreState(State state) {
+        restoreMutationGuard.run();
+        Objects.requireNonNull(state, "state");
+        if (state.intervalTicks() < 0 || state.sequence() < 0
+                || state.lastStart() > (state.active() == null ? Integer.MAX_VALUE : state.active().tick())) {
+            throw new IllegalArgumentException("invalid event continuation state");
+        }
+        LinkedHashMap<String, MarketEventDefinition> restoredDefinitions = new LinkedHashMap<>();
+        for (MarketEventDefinition definition : state.definitions()) {
+            Objects.requireNonNull(definition, "event definition");
+            if (restoredDefinitions.put(definition.id(), definition) != null) {
+                throw new IllegalArgumentException("duplicate event definition");
+            }
+        }
+        if (state.requested() != null && !restoredDefinitions.containsKey(state.requested())) {
+            throw new IllegalArgumentException("requested event is not defined");
+        }
+        Frame restoredActive = state.active();
+        if (restoredActive != null) {
+            MarketEventDefinition definition = restoredDefinitions.get(restoredActive.definition().id());
+            if (definition == null || restoredActive.startTick() > restoredActive.tick()
+                    || restoredActive.sequence() <= 0
+                    || restoredActive.sequence() > state.sequence()) {
+                throw new IllegalArgumentException("invalid active event frame");
+            }
+            restoredActive = new Frame(definition, restoredActive.startTick(),
+                    restoredActive.tick(), restoredActive.sequence());
+        }
+        definitions.clear();
+        definitions.putAll(restoredDefinitions);
+        history.clear();
+        history.addAll(state.history());
+        while (history.size() > 100) history.removeFirst();
+        automatic = state.automatic();
+        intervalTicks = state.intervalTicks();
+        lastStart = state.lastStart();
+        sequence = state.sequence();
+        requested = state.requested();
+        cancelRequested = state.cancelRequested();
+        active = restoredActive;
     }
 
     /** Simulation-thread lifecycle. Active settings are immutable until the next activation. */
@@ -127,6 +205,23 @@ public final class ScenarioEventEngine {
     public record ScenarioEvent(String title, String description, Bias bias) {
         public String displayText() {
             return title + "：" + description;
+        }
+    }
+
+    /** Immutable, bounded event lifecycle state. */
+    public record State(
+            List<MarketEventDefinition> definitions,
+            List<String> history,
+            boolean automatic,
+            int intervalTicks,
+            int lastStart,
+            long sequence,
+            Frame active,
+            String requested,
+            boolean cancelRequested) {
+        public State {
+            definitions = definitions == null ? List.of() : List.copyOf(definitions);
+            history = history == null ? List.of() : List.copyOf(history);
         }
     }
 }

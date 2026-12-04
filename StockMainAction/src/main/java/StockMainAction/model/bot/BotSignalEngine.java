@@ -3,6 +3,7 @@ package StockMainAction.model.bot;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.EnumMap;
+import java.util.List;
 import java.util.Map;
 
 /** Builds public, backward-looking features and scores independent strategy arms. */
@@ -85,6 +86,24 @@ public final class BotSignalEngine {
         return scores;
     }
 
+    /** Captures only the bounded backward-looking signal memory. */
+    public State captureContinuationState() {
+        return new State(List.copyOf(prices), previousImbalance, previousClose,
+                fastEma, slowEma, averageTrueRange);
+    }
+
+    /** Restore-only state injection; it consumes no market data. */
+    public void restoreContinuationState(State state) {
+        if (state == null) throw new IllegalArgumentException("signal state is required");
+        prices.clear();
+        prices.addAll(state.prices());
+        previousImbalance = state.previousImbalance();
+        previousClose = state.previousClose();
+        fastEma = state.fastEma();
+        slowEma = state.slowEma();
+        averageTrueRange = state.averageTrueRange();
+    }
+
     private double momentum(int lookback) {
         if (prices.size() <= lookback) return 0.0;
         Double[] values = prices.toArray(Double[]::new);
@@ -103,5 +122,29 @@ public final class BotSignalEngine {
     private static double finite(double value) { return Double.isFinite(value) ? value : 0.0; }
     private static double clamp(double value, double min, double max) {
         return Double.isFinite(value) ? Math.max(min, Math.min(max, value)) : 0.0;
+    }
+
+    public record State(
+            List<Double> prices,
+            double previousImbalance,
+            double previousClose,
+            double fastEma,
+            double slowEma,
+            double averageTrueRange) {
+        public State {
+            prices = List.copyOf(prices);
+            if (prices.size() > HISTORY_LIMIT || prices.stream().anyMatch(value ->
+                    value == null || !Double.isFinite(value) || value <= 0.0)
+                    || !Double.isFinite(previousImbalance)
+                    || !validNaN(previousClose) || !validNaN(fastEma)
+                    || !validNaN(slowEma) || !Double.isFinite(averageTrueRange)
+                    || averageTrueRange < 0.0) {
+                throw new IllegalArgumentException("invalid bot signal continuation state");
+            }
+        }
+
+        private static boolean validNaN(double value) {
+            return Double.isNaN(value) || Double.isFinite(value);
+        }
     }
 }

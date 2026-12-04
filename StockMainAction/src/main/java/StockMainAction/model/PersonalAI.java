@@ -14,11 +14,17 @@ import StockMainAction.model.strategy.TradingSignal;
 import StockMainAction.model.user.UserAccount;
 import StockMainAction.util.logging.MarketLogger;
 import java.util.Random;
+import StockMainAction.model.random.DeterministicRandom;
 
 /**
  * 個人戶 AI，繼承自散戶 AI RetailInvestorAI， 但可以覆寫部分方法，以符合個人戶的行為需求。
  */
 public class PersonalAI extends RetailInvestorAI {
+
+    enum MarketLogLevel {
+        INFO,
+        WARN
+    }
 
     // 如果想在 PersonalAI 自行紀錄平均成本，可加一個欄位：
     private double personalAverageCost = 0.0;
@@ -29,19 +35,59 @@ public class PersonalAI extends RetailInvestorAI {
     private OrderBook orderBook; // 亦可在 makeDecision 時指定
     private Stock stock;  // 股票實例
     private StockMarketModel model;
+    private final StockMarketModel diagnosticOwnerModel;
 
-    private static final MarketLogger logger = MarketLogger.getInstance();
+    private final PersonalAIMarketLogger logger;
+
+    /** Routes PersonalAI-owned diagnostics through its constructor-injected owner. */
+    private final class PersonalAIMarketLogger {
+        private void info(String message, String category) {
+            write(MarketLogLevel.INFO, message, category);
+        }
+
+        private void warn(String message, String category) {
+            write(MarketLogLevel.WARN, message, category);
+        }
+
+        private void write(MarketLogLevel level, String message, String category) {
+            StockMarketModel owner = diagnosticOwnerModel;
+            if (owner == null) {
+                writeGeneralMarketLog(level, message, category);
+                return;
+            }
+            owner.recordPersonalAIMarketLog(PersonalAI.this, level, message, category);
+        }
+    }
+
+    private static void writeGeneralMarketLog(
+            MarketLogLevel level,
+            String message,
+            String category) {
+        MarketLogger generalLogger = MarketLogger.getInstance();
+        switch (level) {
+            case INFO:
+                generalLogger.info(message, category);
+                break;
+            case WARN:
+                generalLogger.warn(message, category);
+                break;
+            default:
+                throw new IllegalArgumentException("Unsupported PersonalAI log level");
+        }
+    }
     
     public PersonalAI(double initialCash, String traderID, StockMarketModel model, OrderBook orderBook, Stock stock) {
-        this(initialCash, traderID, model, orderBook, stock, new Random());
+        this(initialCash, traderID, model, orderBook, stock, new DeterministicRandom());
     }
 
     public PersonalAI(double initialCash, String traderID, StockMarketModel model,
             OrderBook orderBook, Stock stock, Random random) {
         super(initialCash, traderID, model, random);
         this.model = model;  // 修正：使用 model 參數
+        this.diagnosticOwnerModel = model;
         this.orderBook = orderBook;
         this.stock = stock;
+        this.logger = new PersonalAIMarketLogger();
         
         logger.info("個人戶 AI 初始化完成，自動撤單已禁用", "PERSONAL_AI");
     }
@@ -100,6 +146,15 @@ public class PersonalAI extends RetailInvestorAI {
      */
     public void setAverageCostPrice(double newAvgPrice) {
         this.personalAverageCost = newAvgPrice;
+    }
+
+    /** Restore-only personal continuation field. */
+    public void restorePersonalContinuation(double restoredAverageCostPrice) {
+        if (model != null) model.assertRestoreMutationAllowed();
+        if (!Double.isFinite(restoredAverageCostPrice) || restoredAverageCostPrice < 0) {
+            throw new IllegalArgumentException("invalid personal average cost");
+        }
+        personalAverageCost = restoredAverageCostPrice;
     }
 
     /**
@@ -310,6 +365,56 @@ public class PersonalAI extends RetailInvestorAI {
         // 你可以在這裡加入更多動作（如重設目標價、通知 UI、統計等）
     }
 
+    boolean isBoundToDiagnosticOwner(StockMarketModel candidate) {
+        return diagnosticOwnerModel == candidate;
+    }
+
+    boolean isBoundToCareerPersonalOwner(StockMarketModel candidateModel,
+            OrderBook candidateOrderBook, Stock candidateStock,
+            UserAccount candidateAccount) {
+        return getClass() == PersonalAI.class
+                && model == candidateModel && diagnosticOwnerModel == candidateModel
+                && orderBook == candidateOrderBook && stock == candidateStock
+                && getAccount() == candidateAccount
+                && super.isBoundToCareerPersonalOwner(candidateModel, candidateAccount);
+    }
+
+    final CareerPersonalAIOwnerSnapshot.PersonalState
+            captureCareerPersonalStateForOwner(
+                    StockMarketModel.CareerPersonalAIDecisionCapturePermit permit) {
+        java.util.Objects.requireNonNull(permit, "permit").consumeFor(this);
+        CareerRetailCoreOwnerSnapshot.ActorState baseState =
+                super.captureCareerPersonalBaseStateForOwner(permit);
+        return new CareerPersonalAIOwnerSnapshot.PersonalState(
+                personalAverageCost, personalTakeProfitPrice, baseState);
+    }
+
+    final void restoreCareerPersonalStateFromModel(
+            CareerPersonalAIOwnerSnapshot snapshot,
+            CareerPersonalAIOwnerSnapshot.PersonalState state,
+            StockMarketModel.CareerPersonalAIOwnerRestorePermit permit) {
+        java.util.Objects.requireNonNull(snapshot, "snapshot");
+        java.util.Objects.requireNonNull(state, "state");
+        java.util.Objects.requireNonNull(permit, "permit").consumeFor(
+                this, snapshot, state);
+        if (!Double.isFinite(state.personalAverageCost())
+                || state.personalAverageCost() < 0.0
+                || (state.personalTakeProfitPrice() != null
+                        && (!Double.isFinite(state.personalTakeProfitPrice())
+                                || state.personalTakeProfitPrice() <= 0.0))) {
+            throw new IllegalArgumentException("Career PersonalAI state is invalid");
+        }
+        restoreCareerPersonalBaseStateFromModel(state.retailInvestorBaseState());
+        personalAverageCost = state.personalAverageCost();
+        personalTakeProfitPrice = state.personalTakeProfitPrice();
+        if (Double.doubleToLongBits(personalAverageCost)
+                        != Double.doubleToLongBits(state.personalAverageCost())
+                || !java.util.Objects.equals(personalTakeProfitPrice,
+                        state.personalTakeProfitPrice())) {
+            throw new IllegalStateException("Career PersonalAI detached readback failed");
+        }
+    }
+
     @Override
     public void updateAfterTransaction(String type, int volume, double price) {
         double transactionAmount = price * volume;
@@ -317,7 +422,7 @@ public class PersonalAI extends RetailInvestorAI {
         if (type.equals("buy")) {
 
             // 更新個人平均成本
-            int totalStocks = getAccount().getStockInventory();
+            int totalStocks = getAccount().getTotalStocks();
             if (totalStocks > 0) {
                 personalAverageCost = ((personalAverageCost * (totalStocks - volume)) + transactionAmount) / totalStocks;
             }
@@ -332,13 +437,13 @@ public class PersonalAI extends RetailInvestorAI {
             // 增加可用資金
 
             // 如果全部賣掉，重置均價
-            if (getAccount().getStockInventory() == 0) {
+            if (getAccount().getTotalStocks() == 0) {
                 personalAverageCost = 0.0;
                 personalTakeProfitPrice = null;
             }
 
             logger.info(String.format("個人戶賣出 %d 股，成交價 %.2f，剩餘持股 %d 股，更新後均價 %.2f",
-                    volume, price, getAccount().getStockInventory(), personalAverageCost), "PERSONAL_AI");
+                    volume, price, getAccount().getTotalStocks(), personalAverageCost), "PERSONAL_AI");
         }
 
         // 更新 UI 標籤
@@ -352,7 +457,7 @@ public class PersonalAI extends RetailInvestorAI {
         if ("buy".equals(type)) {
 
             // 更新個人平均成本
-            int totalStocks = getAccount().getStockInventory();
+            int totalStocks = getAccount().getTotalStocks();
             if (totalStocks > 0) {
                 personalAverageCost = ((personalAverageCost * (totalStocks - volume)) + transactionAmount) / totalStocks;
             }
@@ -367,16 +472,48 @@ public class PersonalAI extends RetailInvestorAI {
             // 扣股並增加可用資金
 
             // 若全部賣掉，重置均價
-            if (getAccount().getStockInventory() == 0) {
+            if (getAccount().getTotalStocks() == 0) {
                 personalAverageCost = 0.0;
                 personalTakeProfitPrice = null;
             }
 
             logger.info(String.format("個人戶市價賣出 %d 股，成交價 %.2f，剩餘持股 %d 股，更新後均價 %.2f",
-                    volume, price, getAccount().getStockInventory(), personalAverageCost), "PERSONAL_AI");
+                    volume, price, getAccount().getTotalStocks(), personalAverageCost), "PERSONAL_AI");
         }
 
         // 更新 UI 標籤
+        model.updateLabels();
+    }
+
+    /** Applies one committed fill using its settlement-time position transition. */
+    public void onCommittedFillWithPositionReceipt(String type, int volume, double price,
+            long positionBefore, long positionAfter, boolean marketOrder,
+            boolean sameAccount) {
+        if (sameAccount) {
+            logger.info(String.format("個人戶同帳戶%s成交 %d 股，均價與止盈狀態不變",
+                    "buy".equals(type) ? "買入" : "賣出", volume), "PERSONAL_AI");
+            model.updateLabels();
+            return;
+        }
+        double transactionAmount = price * volume;
+        if ("buy".equals(type)) {
+            if (positionAfter > 0) {
+                personalAverageCost = (personalAverageCost * positionBefore
+                        + transactionAmount) / positionAfter;
+            }
+            personalTakeProfitPrice = personalAverageCost * 1.1;
+            logger.info(String.format("個人戶%s買入 %d 股，成交價 %.2f，更新後均價 %.2f，目標止盈價 %.2f",
+                    marketOrder ? "市價" : "", volume, price, personalAverageCost,
+                    personalTakeProfitPrice), "PERSONAL_AI");
+        } else if ("sell".equals(type)) {
+            if (positionAfter == 0) {
+                personalAverageCost = 0.0;
+                personalTakeProfitPrice = null;
+            }
+            logger.info(String.format("個人戶%s賣出 %d 股，成交價 %.2f，剩餘持股 %d 股，更新後均價 %.2f",
+                    marketOrder ? "市價" : "", volume, price, positionAfter,
+                    personalAverageCost), "PERSONAL_AI");
+        }
         model.updateLabels();
     }
 }

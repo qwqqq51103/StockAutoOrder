@@ -23,6 +23,7 @@ public class MatchingEnginePanel extends JPanel {
                 "撮合引擎設置",
                 TitledBorder.CENTER,
                 TitledBorder.TOP));
+        setMinimumSize(new Dimension(500, 350));
 
         // 主控區（當前模式 + 模式選擇）
         JPanel mainPanel = new JPanel(new GridLayout(3, 1, 5, 5));

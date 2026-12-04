@@ -5,12 +5,24 @@ import java.util.LinkedHashMap;
 
 /** Bounded, deduplicated committed-fill window. Quotes never enter these statistics. */
 public final class InOutTradeWindow {
-    private final LinkedHashMap<String, Fill> fills = new LinkedHashMap<>();
+    private final LinkedHashMap<Object, Fill> fills = new LinkedHashMap<>();
     private static final int CAPACITY = 600;
+    private long anonymousSequence;
 
     public boolean add(Transaction transaction) {
-        if (transaction == null || transaction.getVolume() <= 0 || fills.containsKey(transaction.getId())) return false;
-        fills.put(transaction.getId(), new Fill(transaction.isBuyerInitiated(), transaction.getVolume()));
+        if (transaction == null) return false;
+        return add(transaction.getId(), transaction.isBuyerInitiated(), transaction.getVolume());
+    }
+
+    public boolean add(boolean buyerInitiated, int volume) {
+        if (volume <= 0) return false;
+        anonymousSequence = anonymousSequence == Long.MAX_VALUE ? 1 : anonymousSequence + 1;
+        return add(new PublicFillKey(anonymousSequence), buyerInitiated, volume);
+    }
+
+    private boolean add(Object id, boolean buyerInitiated, int volume) {
+        if (volume <= 0 || fills.containsKey(id)) return false;
+        fills.put(id, new Fill(buyerInitiated, volume));
         if (fills.size() > CAPACITY) fills.remove(fills.keySet().iterator().next());
         return true;
     }
@@ -29,6 +41,7 @@ public final class InOutTradeWindow {
     }
 
     private record Fill(boolean buyerInitiated, int volume) { }
+    private record PublicFillKey(long sequence) { }
     public record Snapshot(long innerVolume, long outerVolume) {
         public int innerPercent() {
             long total = innerVolume + outerVolume;

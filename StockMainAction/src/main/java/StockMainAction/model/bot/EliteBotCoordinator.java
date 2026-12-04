@@ -1,5 +1,6 @@
 package StockMainAction.model.bot;
 
+import StockMainAction.model.random.StatefulRandom;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -82,6 +83,9 @@ public final class EliteBotCoordinator {
     }
 
     public String status() { return status; }
+    public StatefulRandom gameplayRandom() { return fallback.gameplayRandom(); }
+    /** Restore-only continuation seam for the locally owned fallback strategy. */
+    public BotStrategy fallbackStrategyForSnapshot() { return fallback; }
     public void configure(RetailBotConfig config) { fallback.configure(config); }
     public boolean canTakeOpportunity(MarketSnapshot snapshot) {
         return !eventEffect.active() && ready.get() == null && fallback.canTakeOpportunity(snapshot);

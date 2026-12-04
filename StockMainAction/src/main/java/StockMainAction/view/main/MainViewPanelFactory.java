@@ -1,5 +1,6 @@
 package StockMainAction.view.main;
 
+import StockMainAction.view.ui.UiTokens;
 import javax.swing.BorderFactory;
 import javax.swing.JLabel;
 import javax.swing.JLayeredPane;
@@ -21,13 +22,16 @@ public final class MainViewPanelFactory {
 
     public static JLabel ohlcInfoLabel() {
         JLabel label = new JLabel(" ");
-        label.setFont(new Font("Monospaced", Font.BOLD, 12));
-        label.setForeground(new Color(60, 60, 60));
+        label.setFont(UiTokens.NUMERIC_FONT.deriveFont(Font.BOLD));
+        label.setForeground(UiTokens.currentPalette().text());
         label.setOpaque(true);
-        label.setBackground(new Color(255, 255, 255, 230));
+        var panelColor = UiTokens.currentPalette().panel();
+        label.setBackground(new Color(panelColor.getRed(), panelColor.getGreen(),
+                panelColor.getBlue(), 230));
         label.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(new Color(220, 220, 220), 1),
-                BorderFactory.createEmptyBorder(5, 8, 5, 8)
+                BorderFactory.createLineBorder(UiTokens.currentPalette().border(), 1),
+                BorderFactory.createEmptyBorder(
+                        UiTokens.SPACE_2 - 3, UiTokens.SPACE_2, UiTokens.SPACE_2 - 3, UiTokens.SPACE_2)
         ));
         return label;
     }
@@ -82,7 +86,7 @@ public final class MainViewPanelFactory {
 
         JLabel nameLabel = new JLabel(htmlLabel);
         nameLabel.setFont(labelFont);
-        nameLabel.setForeground(new Color(80, 80, 80));
+        nameLabel.setForeground(UiTokens.currentPalette().mutedText());
 
         JLabel countLabel = new JLabel("0");
         countLabel.setFont(countFont);
@@ -96,7 +100,7 @@ public final class MainViewPanelFactory {
     public static JPanel separator() {
         JPanel separator = new JPanel();
         separator.setPreferredSize(new Dimension(1, 25));
-        separator.setBackground(new Color(200, 200, 200));
+        separator.setBackground(UiTokens.DIVIDER);
         return separator;
     }
 }

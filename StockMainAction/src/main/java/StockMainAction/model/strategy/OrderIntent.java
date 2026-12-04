@@ -28,4 +28,8 @@ public record OrderIntent(OrderSide side, OrderType type, int quantity, double p
     public static OrderIntent fok(OrderSide side, int quantity, double price, String reason) {
         return new OrderIntent(side, OrderType.FOK, quantity, price, reason);
     }
+
+    public OrderIntent withQuantity(int nextQuantity) {
+        return new OrderIntent(side, type, nextQuantity, price, reason);
+    }
 }

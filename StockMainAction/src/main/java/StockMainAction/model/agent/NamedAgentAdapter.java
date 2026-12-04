@@ -14,6 +14,8 @@ import java.util.Objects;
 public final class NamedAgentAdapter {
     private final AgentIdentity identity;
     private final Trader delegate;
+    private volatile Runnable delegateAliasGuard = () -> { };
+    private boolean delegateAliasGuardBound;
 
     public NamedAgentAdapter(AgentIdentity identity, Trader delegate) {
         this.identity = Objects.requireNonNull(identity, "identity");
@@ -31,12 +33,23 @@ public final class NamedAgentAdapter {
         return identity;
     }
 
+    /** Binds a Career boundary before the session is published to callers. */
+    public synchronized void bindDelegateAliasGuard(Runnable guard) {
+        if (delegateAliasGuardBound) {
+            throw new IllegalStateException("named actor delegate guard is already bound");
+        }
+        delegateAliasGuard = Objects.requireNonNull(guard, "guard");
+        delegateAliasGuardBound = true;
+    }
+
     public Trader getDelegate() {
+        delegateAliasGuard.run();
         return delegate;
     }
 
     /** Returns the exact account owned by the delegated Trader. */
     public UserAccount getAccount() {
+        delegateAliasGuard.run();
         return delegate.getAccount();
     }
 

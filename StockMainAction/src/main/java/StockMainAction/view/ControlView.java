@@ -50,6 +50,7 @@ public class ControlView extends JFrame {
     // 分頁面板
     private JTabbedPane tabbedPane;
     private JPanel rootPanel;
+    private boolean sandboxToolsVisible;
     private Consumer<String> performanceModeListener = mode -> { };
 
     public ControlView() {
@@ -434,11 +435,17 @@ public class ControlView extends JFrame {
     }
 
     public void setSandboxToolsVisible(boolean visible) {
+        sandboxToolsVisible = visible;
         if (quickTradePanel != null) {
             quickTradePanel.setSandboxInterventionVisible(visible);
         }
         setOptionalTabVisible("撮合引擎", matchingEngineScrollPane, visible);
         setOptionalTabVisible("主力狀態", mainForceStatusPanel, visible);
+    }
+
+    /** Returns the explicit UI-surface mode; this does not expose domain truth. */
+    public boolean isSandboxToolsVisible() {
+        return sandboxToolsVisible;
     }
 
     private void setOptionalTabVisible(String title, Component component, boolean visible) {

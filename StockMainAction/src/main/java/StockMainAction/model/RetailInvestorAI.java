@@ -13,9 +13,11 @@ import StockMainAction.model.bot.BotRiskManager;
 import StockMainAction.model.strategy.OrderIntent;
 import StockMainAction.model.strategy.OrderAgeTracker;
 import StockMainAction.model.strategy.StrategyExecutionResult;
+import java.util.function.UnaryOperator;
 import java.util.Random;
 import java.time.Clock;
 import java.text.DecimalFormat;
+import StockMainAction.model.random.DeterministicRandom;
 import StockMainAction.util.logging.MarketLogger;
 import StockMainAction.util.logging.DecisionFactorLogger;
 import StockMainAction.model.core.Transaction;
@@ -23,6 +25,7 @@ import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 
 /**
@@ -32,6 +35,7 @@ public class RetailInvestorAI implements Trader {
 
     private final Random random;
     private final Random randProfile; // 每位散戶專屬隨機源（由 traderID 決定）
+    private boolean careerProfileRandomTransferred;
     private double buyThreshold = 0.95; // 調低門檻以增加買入機會
     private double sellThreshold = 3.5; // 調低門檻以增加賣出機會
     private boolean ignoreThreshold = false;
@@ -41,9 +45,87 @@ public class RetailInvestorAI implements Trader {
     private OrderBook orderBook; // 亦可在 makeDecision 時指定
     private Stock stock;  // 股票實例
     private DecimalFormat decimalFormat = new DecimalFormat("#,##0.00"); // 格式化價格顯示
-    private static final MarketLogger logger = MarketLogger.getInstance();
+    enum MarketLogLevel {
+        DEBUG,
+        DEBUG_THROTTLED,
+        INFO,
+        WARN,
+        ERROR
+    }
 
-    private static void logOptionalFailure(Exception ex) {
+    private final StockMarketModel diagnosticOwnerModel;
+    private final RetailInvestorAIMarketLogger logger;
+
+    /** Routes this actor's diagnostics through its constructor-captured model owner. */
+    private final class RetailInvestorAIMarketLogger {
+        private void debug(String message, String category) {
+            write(MarketLogLevel.DEBUG, message, category, null, 0L);
+        }
+
+        private void debugThrottled(String message, String category, String key, long intervalMs) {
+            write(MarketLogLevel.DEBUG_THROTTLED, message, category, key, intervalMs);
+        }
+
+        private void info(String message, String category) {
+            write(MarketLogLevel.INFO, message, category, null, 0L);
+        }
+
+        private void warn(String message, String category) {
+            write(MarketLogLevel.WARN, message, category, null, 0L);
+        }
+
+        private void error(String message, String category) {
+            write(MarketLogLevel.ERROR, message, category, null, 0L);
+        }
+
+        private void write(
+                MarketLogLevel level,
+                String message,
+                String category,
+                String throttleKey,
+                long throttleIntervalMs) {
+            StockMarketModel owner = diagnosticOwnerModel;
+            if (owner == null) {
+                writeGeneralMarketLog(level, message, category, throttleKey, throttleIntervalMs);
+                return;
+            }
+            owner.recordRetailInvestorAIMarketLog(
+                    RetailInvestorAI.this, level, message, category,
+                    throttleKey, throttleIntervalMs);
+        }
+    }
+
+    private static void writeGeneralMarketLog(
+            MarketLogLevel level,
+            String message,
+            String category,
+            String throttleKey,
+            long throttleIntervalMs) {
+        MarketLogger generalLogger = MarketLogger.getInstance();
+        switch (level) {
+            case DEBUG:
+                generalLogger.debug(message, category);
+                break;
+            case DEBUG_THROTTLED:
+                generalLogger.debugThrottled(
+                        message, category, throttleKey, throttleIntervalMs);
+                break;
+            case INFO:
+                generalLogger.info(message, category);
+                break;
+            case WARN:
+                generalLogger.warn(message, category);
+                break;
+            case ERROR:
+                generalLogger.error(message, category);
+                break;
+            default:
+                throw new IllegalArgumentException("Unsupported RetailInvestorAI log level");
+        }
+    }
+
+
+    private void logOptionalFailure(Exception ex) {
         logger.debugThrottled("散戶策略選配訊號降級：" + ex.getMessage(),
                 "STRATEGY_FALLBACK", "retail", 60_000);
     }
@@ -51,16 +133,126 @@ public class RetailInvestorAI implements Trader {
 
     // 訂單管理相關
     private final OrderAgeTracker orderAges;
+    private final Clock orderAgeClock;
     private final java.util.Map<String, Integer> botOrderTicks = new java.util.HashMap<>();
     private volatile String botExecutionStatus = "尚未決策";
     public String getBotExecutionStatus() { return botExecutionStatus; }
 
+    /** Read-only logical cooldown state for the Phase 2F.2A capture seam. */
+    public int getCooldownStepsForSnapshot() { return Math.max(0, cooldownSteps); }
+
+    /** Read-only logical last-trade tick for the Phase 2F.2A capture seam. */
+    public int getLastTradeStepForSnapshot() { return lastTradeStep < 0 ? -1 : lastTradeStep; }
+
+    /** Read-only bounded loss counter for the Phase 2F.2A capture seam. */
+    public int getConsecutiveLossesForSnapshot() { return Math.max(0, consecutiveLosses); }
+
+    /** Read-only trailing reference used by the existing retail risk logic. */
+    public double getPeakPriceSinceEntryForSnapshot() { return Math.max(0.0, peakPriceSinceEntry); }
+
+    /** Relative order-age state; absolute Clock timestamps never leave the owner. */
+    public Map<String, Long> captureOrderAgesForSnapshot(long captureClockMillis) {
+        return orderAges.captureAgesAt(captureClockMillis);
+    }
+
+    final boolean usesCareerOrderAgeClock(StockMarketModel expectedModel,
+            Clock expectedClock) {
+        return model == expectedModel && orderAgeClock == expectedClock;
+    }
+
+    final boolean usesSystemUtcOrderAgeClock() {
+        return orderAgeClock.getClass() == Clock.systemUTC().getClass()
+                && orderAgeClock.getZone().equals(java.time.ZoneOffset.UTC);
+    }
+
+    final Map<String, Long> captureCareerOrderAgeMapFromRoot(
+            StockMainAction.persistence.session.GameSessionRuntime
+                    .CareerActorOrderAgeOwnerCapturePermit rootPermit,
+            CareerActorOrderAgeOwnerSnapshot.CaptureIdentity identity) {
+        if (model == null) {
+            throw new IllegalStateException("Retail Career order-age owner is unavailable");
+        }
+        return model.captureCareerActorOrderAgeMapFromActor(
+                rootPermit, identity, this, orderAges);
+    }
+
+    /** Logical order-lifetime ticks used by the existing bot order manager. */
+    public Map<String, Long> captureBotOrderTicksForSnapshot() {
+        return botOrderTicks.entrySet().stream()
+                .filter(entry -> entry.getKey() != null && entry.getValue() != null)
+                .collect(Collectors.toUnmodifiableMap(Map.Entry::getKey,
+                        entry -> (long) Math.max(0, entry.getValue())));
+    }
+
+    /** Logical cadence counter used by the existing cancellation check. */
+    public int getOrderManagementCounterForSnapshot() {
+        return Math.max(0, orderCancelCounter);
+    }
+
+    /** Restore-only continuation seam for retail and PersonalAI owners. */
+    public void restoreContinuationState(
+            int restoredCooldownSteps,
+            int restoredLastTradeStep,
+            double restoredAverageCostPrice,
+            double restoredRealizedPnl,
+            int restoredConsecutiveLosses,
+            double restoredPeakPriceSinceEntry,
+            long restoredOrderManagementCounter,
+            Map<String, Long> restoredOrderAges,
+            Map<String, Long> restoredBotOrderTicks,
+            long restoreClockMillis) {
+        if (model != null) model.assertRestoreMutationAllowed();
+        if (restoredCooldownSteps < 0 || restoredConsecutiveLosses < 0
+                || restoredOrderManagementCounter < 0
+                || restoredOrderManagementCounter > Integer.MAX_VALUE
+                || !Double.isFinite(restoredAverageCostPrice)
+                || !Double.isFinite(restoredRealizedPnl)
+                || !Double.isFinite(restoredPeakPriceSinceEntry)
+                || restoredAverageCostPrice < 0 || restoredPeakPriceSinceEntry < 0) {
+            throw new IllegalArgumentException("invalid retail continuation state");
+        }
+        orderAges.restoreAgesAt(restoreClockMillis,
+                restoredOrderAges == null ? Map.of() : restoredOrderAges);
+        botOrderTicks.clear();
+        if (restoredBotOrderTicks != null) {
+            for (Map.Entry<String, Long> entry : restoredBotOrderTicks.entrySet()) {
+                if (entry.getKey() == null || entry.getKey().isBlank()
+                        || entry.getValue() == null || entry.getValue() < 0
+                        || entry.getValue() > Integer.MAX_VALUE) {
+                    throw new IllegalArgumentException("invalid bot order placement tick");
+                }
+                botOrderTicks.put(entry.getKey(), entry.getValue().intValue());
+            }
+        }
+        cooldownSteps = restoredCooldownSteps;
+        lastTradeStep = restoredLastTradeStep < 0 ? -999999 : restoredLastTradeStep;
+        averageCostPrice = restoredAverageCostPrice;
+        realizedPnl = restoredRealizedPnl;
+        consecutiveLosses = restoredConsecutiveLosses;
+        peakPriceSinceEntry = restoredPeakPriceSinceEntry;
+        orderCancelCounter = (int) restoredOrderManagementCounter;
+    }
+
+    final void restoreCareerOrderAgeState(Map<String, Long> orderAgesById,
+            long restoreClockMillis) {
+        if (model != null) model.assertRestoreMutationAllowed();
+        orderAges.restoreAgesAt(restoreClockMillis,
+                orderAgesById == null ? Map.of() : orderAgesById);
+    }
+
     public void maintainBotOrders(int tick, int lifetime) {
+        assertCareerDecisionMutationAdmitted();
         if (orderBook == null) return;
         List<Order> own = new ArrayList<>();
         own.addAll(orderBook.getBuyOrders().stream().filter(o -> o.getTrader() == this).toList());
         own.addAll(orderBook.getSellOrders().stream().filter(o -> o.getTrader() == this).toList());
-        botOrderTicks.keySet().retainAll(own.stream().map(Order::getId).collect(Collectors.toSet()));
+        java.util.Set<String> activeOrderIds = own.stream()
+                .map(Order::getId)
+                .collect(Collectors.toSet());
+        botOrderTicks.keySet().retainAll(activeOrderIds);
+        if (model != null && model.isCareerSession()) {
+            orderAges.retain(activeOrderIds);
+        }
         for (Order order : own) {
             int created = botOrderTicks.computeIfAbsent(order.getId(), id -> tick);
             if (tick - created >= lifetime && orderBook.cancelOrder(order.getId())) {
@@ -114,7 +306,7 @@ public class RetailInvestorAI implements Trader {
      * @param model 市場模型
      */
     public RetailInvestorAI(double initialCash, String traderID, StockMarketModel model) {
-        this(initialCash, traderID, model, new Random(), Clock.systemUTC());
+        this(initialCash, traderID, model, new DeterministicRandom(), Clock.systemUTC());
     }
 
     public RetailInvestorAI(double initialCash, String traderID, StockMarketModel model, Random random) {
@@ -125,9 +317,12 @@ public class RetailInvestorAI implements Trader {
             Random random, Clock clock) {
         this.traderID = traderID;
         this.model = model;
+        this.diagnosticOwnerModel = model;
+        this.logger = new RetailInvestorAIMarketLogger();
         this.random = java.util.Objects.requireNonNull(random, "random");
-        this.orderAges = new OrderAgeTracker(clock);
-        this.randProfile = new Random(traderID.hashCode());
+        this.orderAgeClock = java.util.Objects.requireNonNull(clock, "clock");
+        this.orderAges = new OrderAgeTracker(orderAgeClock);
+        this.randProfile = new DeterministicRandom(traderID.hashCode());
         this.initialCash = initialCash;
 
         // 設置隨機的買入和賣出門檻
@@ -197,9 +392,191 @@ public class RetailInvestorAI implements Trader {
         return account;
     }
 
+    boolean isBoundToRetailInvestorDiagnosticOwner(StockMarketModel candidate) {
+        return diagnosticOwnerModel == candidate;
+    }
+
+    final boolean isBoundToCareerRetailCoreOwner(StockMarketModel candidateModel,
+            OrderBook candidateOrderBook, Stock candidateStock, Clock candidateClock) {
+        return model == candidateModel && diagnosticOwnerModel == candidateModel
+                && orderBook == candidateOrderBook && stock == candidateStock
+                && orderAgeClock == candidateClock && account != null
+                && account.getClass() == UserAccount.class;
+    }
+
+    final boolean isBoundToCareerPersonalOwner(StockMarketModel candidateModel,
+            UserAccount candidateAccount) {
+        return model == candidateModel && diagnosticOwnerModel == candidateModel
+                && orderBook == null && stock == null
+                && account == candidateAccount && account != null
+                && account.getClass() == UserAccount.class && usesSystemUtcOrderAgeClock();
+    }
+
+    final CareerRetailCoreOwnerSnapshot.ActorState captureCareerRetailCoreStateForOwner(
+            StockMarketModel.CareerRetailCoreDecisionCapturePermit permit) {
+        java.util.Objects.requireNonNull(permit, "permit").consumeFor(this);
+        return captureCareerRetailCoreStateRaw();
+    }
+
+    final CareerRetailCoreOwnerSnapshot.ActorState captureCareerPersonalBaseStateForOwner(
+            StockMarketModel.CareerPersonalAIDecisionCapturePermit permit) {
+        java.util.Objects.requireNonNull(permit, "permit")
+                .assertRetailInvestorBaseStateCaptureFor(this);
+        return captureCareerRetailCoreStateRaw();
+    }
+
+    private CareerRetailCoreOwnerSnapshot.ActorState captureCareerRetailCoreStateRaw() {
+        StockMarketModel.RetailStrategyConfig cachedConfig = retailCfgCache;
+        return new CareerRetailCoreOwnerSnapshot.ActorState(
+                careerProfileRandomTransferred,
+                buyThreshold,
+                sellThreshold,
+                ignoreThreshold,
+                profile.name(),
+                riskFactor,
+                marketOrderBias,
+                fokBias,
+                stopLossPrice,
+                takeProfitPrice,
+                averageCostPrice,
+                realizedPnl,
+                consecutiveLosses,
+                lastTradeStep,
+                cooldownSteps,
+                peakPriceSinceEntry,
+                orderCancelCounter,
+                botOrderTicks,
+                riskPerTrade,
+                cachedConfig != null,
+                cachedConfig == null ? 0 : cachedConfig.lossCooldownPerLoss,
+                cachedConfig == null ? 0 : cachedConfig.minTradeWaitTicks,
+                smaWeight,
+                rsiWeight,
+                volatilityWeight,
+                maxOffsetRatio);
+    }
+
+    /** Rehydrates this actor's exact fixed Career retail decision-core owner. */
+    final void restoreCareerRetailCoreStateFromModel(
+            CareerRetailCoreOwnerSnapshot snapshot,
+            CareerRetailCoreOwnerSnapshot.ActorState state,
+            StockMarketModel.CareerRetailCoreOwnerRestorePermit permit, int ordinal) {
+        java.util.Objects.requireNonNull(snapshot, "snapshot");
+        java.util.Objects.requireNonNull(state, "state");
+        java.util.Objects.requireNonNull(permit, "permit").consumeFor(
+                this, snapshot, state, ordinal);
+        restoreCareerRetailCoreState(state);
+        if (!captureCareerRetailCoreStateRaw().equals(state)) {
+            throw new IllegalStateException(
+                    "Career retail actor core detached readback failed");
+        }
+    }
+
+    /** Applies the inherited retail fields carried by the separate player owner. */
+    final void restoreCareerPersonalBaseStateFromModel(
+            CareerRetailCoreOwnerSnapshot.ActorState state) {
+        if (getClass() != PersonalAI.class || model == null || !model.isCareerSession()) {
+            throw new IllegalStateException(
+                    "Career PersonalAI base state target is incompatible");
+        }
+        restoreCareerRetailCoreState(java.util.Objects.requireNonNull(state, "state"));
+        if (!captureCareerRetailCoreStateRaw().equals(state)) {
+            throw new IllegalStateException(
+                    "Career PersonalAI inherited retail-state readback failed");
+        }
+    }
+
+    private void restoreCareerRetailCoreState(
+            CareerRetailCoreOwnerSnapshot.ActorState state) {
+        if (model == null) {
+            throw new IllegalStateException("Career retail actor model is unavailable");
+        }
+        model.assertRestoreMutationAllowed();
+        StrategyProfile restoredProfile = StrategyProfile.valueOf(state.strategyProfileName());
+        if (restoredProfile != profile
+                || Double.compare(state.riskFactor(), riskFactor) != 0
+                || Double.compare(state.marketOrderBias(), marketOrderBias) != 0
+                || Double.compare(state.fokBias(), fokBias) != 0
+                || !Double.isFinite(state.buyThreshold())
+                || !Double.isFinite(state.sellThreshold())
+                || !Double.isFinite(state.averageCostPrice())
+                || state.averageCostPrice() < 0.0
+                || !Double.isFinite(state.realizedPnl())
+                || state.consecutiveLosses() < 0 || state.cooldownSteps() < 0
+                || !Double.isFinite(state.peakPriceSinceEntry())
+                || state.peakPriceSinceEntry() < 0.0 || state.orderCancelCounter() < 0
+                || !Double.isFinite(state.riskPerTrade()) || state.riskPerTrade() < 0.0
+                || state.riskPerTrade() > 0.5
+                || !Double.isFinite(state.smaWeight()) || !Double.isFinite(state.rsiWeight())
+                || !Double.isFinite(state.volatilityWeight())
+                || !Double.isFinite(state.maxOffsetRatio())
+                || invalidPositivePrice(state.stopLossPrice())
+                || invalidPositivePrice(state.takeProfitPrice())) {
+            throw new IllegalArgumentException(
+                    "Career retail actor state is incompatible with the fixed actor");
+        }
+        for (Map.Entry<String, Integer> entry : state.botOrderTicks().entrySet()) {
+            if (entry.getKey() == null || entry.getKey().isBlank()
+                    || entry.getValue() == null || entry.getValue() < 0
+                    || entry.getValue() > model.getTimeStep()) {
+                throw new IllegalArgumentException("invalid Career retail bot-order tick state");
+            }
+        }
+        StockMarketModel.RetailStrategyConfig currentConfig =
+                model.retailStrategyConfigForActorDecision();
+        if (state.retailConfigCachePresent()) {
+            if (currentConfig == null
+                    || currentConfig.lossCooldownPerLoss
+                            != state.cachedLossCooldownPerLoss()
+                    || currentConfig.minTradeWaitTicks != state.cachedMinTradeWaitTicks()) {
+                throw new IllegalArgumentException(
+                        "Career retail actor config cache differs from model config owner");
+            }
+        } else if (state.cachedLossCooldownPerLoss() != 0
+                || state.cachedMinTradeWaitTicks() != 0) {
+            throw new IllegalArgumentException(
+                    "Career retail actor absent config cache has nonzero cached values");
+        }
+
+        careerProfileRandomTransferred = state.careerProfileRandomTransferred();
+        buyThreshold = state.buyThreshold();
+        sellThreshold = state.sellThreshold();
+        ignoreThreshold = state.ignoreThreshold();
+        stopLossPrice = state.stopLossPrice();
+        takeProfitPrice = state.takeProfitPrice();
+        averageCostPrice = state.averageCostPrice();
+        realizedPnl = state.realizedPnl();
+        consecutiveLosses = state.consecutiveLosses();
+        lastTradeStep = state.lastTradeStep();
+        cooldownSteps = state.cooldownSteps();
+        peakPriceSinceEntry = state.peakPriceSinceEntry();
+        orderCancelCounter = state.orderCancelCounter();
+        botOrderTicks.clear();
+        botOrderTicks.putAll(state.botOrderTicks());
+        riskPerTrade = state.riskPerTrade();
+        retailCfgCache = state.retailConfigCachePresent() ? currentConfig : null;
+        smaWeight = state.smaWeight();
+        rsiWeight = state.rsiWeight();
+        volatilityWeight = state.volatilityWeight();
+        maxOffsetRatio = state.maxOffsetRatio();
+    }
+
+    private static boolean invalidPositivePrice(Double value) {
+        return value != null && (!Double.isFinite(value) || value <= 0.0);
+    }
+
     void bindTradingContext(OrderBook orderBook, Stock stock) {
-        this.orderBook = java.util.Objects.requireNonNull(orderBook, "orderBook");
-        this.stock = java.util.Objects.requireNonNull(stock, "stock");
+        OrderBook boundOrderBook = java.util.Objects.requireNonNull(orderBook, "orderBook");
+        Stock boundStock = java.util.Objects.requireNonNull(stock, "stock");
+        if (model != null && model.isCareerSession()
+                && (this.orderBook != null || this.stock != null)) {
+            if (this.orderBook != boundOrderBook || this.stock != boundStock) {
+                throw new IllegalStateException("Career retail market owners are already bound");
+            }
+            return;
+        }
+        this.orderBook = boundOrderBook;
+        this.stock = boundStock;
     }
 
     @Override
@@ -211,6 +588,7 @@ public class RetailInvestorAI implements Trader {
 
     @Override
     public void updateAfterTransaction(String type, int volume, double price) {
+        assertCareerTradeMutationAdmitted();
         double transactionAmount = price * volume;
 
         if ("buy".equals(type)) {
@@ -251,6 +629,7 @@ public class RetailInvestorAI implements Trader {
 
     @Override
     public void updateAverageCostPrice(String type, int volume, double price) {
+        assertCareerTradeMutationAdmitted();
         double transactionAmount = price * volume;
 
         if ("buy".equals(type)) {
@@ -289,6 +668,46 @@ public class RetailInvestorAI implements Trader {
         }
     }
 
+    /** Applies one committed fill using its settlement-time position transition. */
+    public void onCommittedFillWithPositionReceipt(String type, int volume, double price,
+            long positionBefore, long positionAfter, boolean marketOrder,
+            boolean sameAccount) {
+        assertCareerTradeMutationAdmitted();
+        if (sameAccount) {
+            touchTradeStep();
+            logger.info(String.format("【散戶同帳戶成交】散戶 %s %s %d 股，持倉成本與損益不變",
+                    traderID, "buy".equals(type) ? "買入" : "賣出", volume),
+                    "RETAIL_TRANSACTION");
+            if (model != null) model.updateLabels();
+            return;
+        }
+        if ("buy".equals(type)) {
+            if (positionAfter > 0) {
+                averageCostPrice = (averageCostPrice * positionBefore + price * volume)
+                        / positionAfter;
+                peakPriceSinceEntry = Math.max(peakPriceSinceEntry, price);
+            }
+            touchTradeStep();
+            logger.info(String.format("【散戶-%s買入更新】散戶 %s 買入 %d 股，價格 %.2f",
+                    marketOrder ? "市價" : "限價", traderID, volume, price), "RETAIL_TRANSACTION");
+        } else if ("sell".equals(type)) {
+            double pnlDelta = averageCostPrice > 0
+                    ? (price - averageCostPrice) * volume : 0.0;
+            realizedPnl += pnlDelta;
+            onRealizedPnlDelta(pnlDelta);
+            if (positionAfter == 0) {
+                averageCostPrice = 0.0;
+                peakPriceSinceEntry = 0.0;
+                stopLossPrice = null;
+                takeProfitPrice = null;
+            }
+            touchTradeStep();
+            logger.info(String.format("【散戶-%s賣出更新】散戶 %s 賣出 %d 股，價格 %.2f",
+                    marketOrder ? "市價" : "限價", traderID, volume, price), "RETAIL_TRANSACTION");
+        }
+        if (model != null) model.updateLabels();
+    }
+
     // ========== 核心行為決策 ==========
     /**
      * 散戶行為決策
@@ -298,6 +717,11 @@ public class RetailInvestorAI implements Trader {
      * @param simulation 模擬實例
      */
     public void makeDecision(Stock stock, OrderBook orderBook, StockMarketModel model) {
+        assertCareerDecisionMutationAdmitted(model);
+        if (this.model != null && this.model.isCareerSession()
+                && (stock != this.stock || orderBook != this.orderBook)) {
+            throw new IllegalStateException("Career retail decision must use its bound market owners");
+        }
         // 如果傳入的 model 不為 null，更新當前實例的 model 引用
         if (model != null) {
             this.model = model;
@@ -319,16 +743,15 @@ public class RetailInvestorAI implements Trader {
             this.orderBook = orderBook; // 如需使用私有函式下單時需有此參考
             double availableFunds = account.getAvailableFunds();
             double currentPrice = stock.getPrice();
-            double sma = model.getMarketAnalyzer().calculateSMA();
-            double rsi = model.getMarketAnalyzer().getRSI();
-            double volatility = model.getMarketAnalyzer().getVolatility();
+            double sma = model.calculateMarketSmaForActor();
+            double rsi = model.getMarketRsiForActor();
+            double volatility = model.getCachedMarketVolatilityForActor();
             StringBuilder decisionReason = new StringBuilder();
 
             // === 讀取 UI/Model 下發的散戶策略設定 ===
-            StockMarketModel.RetailStrategyConfig cfg =
-                    (this.model != null && this.model.getRetailStrategyConfig() != null)
-                            ? this.model.getRetailStrategyConfig()
-                            : StockMarketModel.RetailStrategyConfig.defaults();
+            StockMarketModel.RetailStrategyConfig cfg = this.model == null
+                    ? null : this.model.retailStrategyConfigForActorDecision();
+            if (cfg == null) cfg = StockMarketModel.RetailStrategyConfig.defaults();
             this.retailCfgCache = cfg;
             // 套用可調參數
             this.riskPerTrade = Math.max(0.0, Math.min(0.5, cfg.riskPerTrade));
@@ -357,12 +780,12 @@ public class RetailInvestorAI implements Trader {
 
             // === 訊號：趨勢 + MACD/KDJ + RSI ===
             double trend = 0.0;
-            try { trend = model.getMarketAnalyzer().getTrendUsingMA(); }
+            try { trend = model.getMarketTrendUsingMaForActor(); }
             catch (Exception ignore) { logOptionalFailure(ignore); }
             double macdHist = Double.NaN, k = Double.NaN;
-            try { macdHist = model.getLastMacdHist(); }
+            try { macdHist = model.readLastMacdHistForActor(); }
             catch (Exception ignore) { logOptionalFailure(ignore); }
-            try { k = model.getLastK(); }
+            try { k = model.readLastKForActor(); }
             catch (Exception ignore) { logOptionalFailure(ignore); }
 
             boolean hasPos = getTotalPosition() > 0;
@@ -890,9 +1313,9 @@ public class RetailInvestorAI implements Trader {
      * 隨機交易 - 增強版，加入不同訂單類型
      */
     private void executeRandomTransaction(double availableFunds, double currentPrice, StringBuilder decisionReason, Stock stock) {
-        double sma = model.getMarketAnalyzer().calculateSMA();
-        double rsi = model.getMarketAnalyzer().getRSI();
-        double volatility = model.getMarketAnalyzer().getVolatility();
+        double sma = model.calculateMarketSmaForActor();
+        double rsi = model.getMarketRsiForActor();
+        double volatility = model.getCachedMarketVolatilityForActor();
 
         // 選擇交易類型
         String txType = random.nextDouble() < 0.5 ? "buy" : "sell";
@@ -924,7 +1347,7 @@ public class RetailInvestorAI implements Trader {
                             traderID, actualBuy
                     ), "RETAIL_INVESTOR_RANDOM");
                     decisionReason.append("【隨機操作】市價買入 ").append(actualBuy).append(" 股。\n");
-                    setStopLossAndTakeProfit(currentPrice, model.getMarketAnalyzer().getVolatility());
+                    setStopLossAndTakeProfit(currentPrice, model.getCachedMarketVolatilityForActor());
                 } else {
                     logger.warn(String.format(
                             "散戶%s 隨機市價買入失敗：買入量 %d",
@@ -946,7 +1369,7 @@ public class RetailInvestorAI implements Trader {
                             traderID, actualBuy, buyLimitPrice
                     ), "RETAIL_INVESTOR_RANDOM");
                     decisionReason.append("【隨機操作】限價買入 ").append(actualBuy).append(" 股，價格 " + decimalFormat.format(buyLimitPrice) + "。\n");
-                    setStopLossAndTakeProfit(currentPrice, model.getMarketAnalyzer().getVolatility());
+                    setStopLossAndTakeProfit(currentPrice, model.getCachedMarketVolatilityForActor());
                 } else {
                     logger.warn(String.format(
                             "散戶%s 隨機限價買入失敗：買入量 %d，限價=%.2f",
@@ -969,7 +1392,7 @@ public class RetailInvestorAI implements Trader {
                             traderID, buyAmount, buyPrice
                     ), "RETAIL_INVESTOR_RANDOM");
                     decisionReason.append("【隨機操作】FOK買入 ").append(buyAmount).append(" 股，價格 " + decimalFormat.format(buyPrice) + "。\n");
-                    setStopLossAndTakeProfit(currentPrice, model.getMarketAnalyzer().getVolatility());
+                    setStopLossAndTakeProfit(currentPrice, model.getCachedMarketVolatilityForActor());
                 } else {
                     logger.warn(String.format(
                             "散戶%s 隨機FOK買入失敗：買入量 %d，價格=%.2f",
@@ -1172,8 +1595,8 @@ public class RetailInvestorAI implements Trader {
 
         // 市價單門檻化：僅在強趨勢與高速度時允許
         try {
-            double tps = model != null ? model.getRecentTPS(40) : 0.0;
-            double imb = model != null ? model.getRecentTickImbalance(40) : 0.0;
+            double tps = model != null ? model.readRecentTPSForActor(40) : 0.0;
+            double imb = model != null ? model.readRecentTickImbalanceForActor(40) : 0.0;
             boolean strongFlow = (tps >= 2.0) && (imb > 0.15); // 可調參
             if (!strongFlow) {
                 // 降級為限價單：貼近買一/賣一之間（避免追買）
@@ -1213,8 +1636,8 @@ public class RetailInvestorAI implements Trader {
 
         // 市價單門檻化：僅在強趨勢與高速度時允許
         try {
-            double tps = model != null ? model.getRecentTPS(40) : 0.0;
-            double imb = model != null ? model.getRecentTickImbalance(40) : 0.0;
+            double tps = model != null ? model.readRecentTPSForActor(40) : 0.0;
+            double imb = model != null ? model.readRecentTickImbalanceForActor(40) : 0.0;
             boolean strongFlow = (tps >= 2.0) && (imb < -0.15); // 可調參
             if (!strongFlow) {
                 // 降級為限價單：貼近賣一/買一之間（避免砍賣）
@@ -1245,7 +1668,9 @@ public class RetailInvestorAI implements Trader {
     /** Executes a validated machine intent through the same risk and order pipeline as every other trader. */
     public boolean prepareBotExecution(MarketSnapshot snapshot) {
         if (snapshot == null) return false;
-        if (orderBook == null && model != null && model.getOrderBook() != null && model.getStock() != null) {
+        assertCareerDecisionMutationAdmitted();
+        if (orderBook == null && model != null && !model.isCareerSession()
+                && model.getOrderBook() != null && model.getStock() != null) {
             bindTradingContext(model.getOrderBook(), model.getStock());
         }
         if (orderBook == null) return false;
@@ -1273,7 +1698,9 @@ public class RetailInvestorAI implements Trader {
         if (snapshot == null) {
             return new StrategyExecutionResult(false, null, null, "snapshot 不可為 null");
         }
-        if (orderBook == null && model != null && model.getOrderBook() != null && model.getStock() != null) {
+        assertCareerDecisionMutationAdmitted();
+        if (orderBook == null && model != null && !model.isCareerSession()
+                && model.getOrderBook() != null && model.getStock() != null) {
             bindTradingContext(model.getOrderBook(), model.getStock());
         }
         if (orderBook == null) {
@@ -1292,7 +1719,15 @@ public class RetailInvestorAI implements Trader {
 
     /** Executes a validated machine decision through the existing intent pipeline. */
     public boolean executeBotDecision(BotDecision decision, MarketSnapshot snapshot) {
+        return executeBotDecision(decision, snapshot, UnaryOperator.identity());
+    }
+
+    /** Executes a validated decision after a narrowly scoped intent-size adapter. */
+    public boolean executeBotDecision(BotDecision decision, MarketSnapshot snapshot,
+            UnaryOperator<OrderIntent> intentAdapter) {
         if (decision == null || snapshot == null) return false;
+        assertCareerDecisionMutationAdmitted();
+        java.util.Objects.requireNonNull(intentAdapter, "intentAdapter");
         if (!prepareBotExecution(snapshot)) return orderBook != null;
         botExecutionStatus = decision.reason();
         if (decision.action() == BotDecision.Action.HOLD || decision.confidence() < 0.20) return true;
@@ -1328,13 +1763,18 @@ public class RetailInvestorAI implements Trader {
                     ? OrderIntent.fok(side, quantity, price, "elite AI: " + decision.reason())
                     : OrderIntent.limit(side, quantity, price, "elite AI: " + decision.reason());
         }
+        intent = intentAdapter.apply(intent);
+        if (intent == null) {
+            botExecutionStatus = "委託略過：注意力效果將數量縮至零";
+            return true;
+        }
         var result = executeIntent(orderBook, intent);
         if (result.accepted() && decision.orderType() == OrderType.LIMIT && result.submission() != null) {
             trackOrderCreation(result.submission().orderId());
             botOrderTicks.put(result.submission().orderId(), snapshot.tick());
         }
         botExecutionStatus = result.accepted()
-                ? decision.action() + " " + quantity + "股：" + decision.reason()
+                ? decision.action() + " " + intent.quantity() + "股：" + decision.reason()
                 : "委託未接受：" + result.failureReason();
         return result.accepted();
     }
@@ -1355,7 +1795,8 @@ public class RetailInvestorAI implements Trader {
             markPrice = Math.max(markPrice, limitPrice);
         }
         double equity = account.getTotalFunds() + account.getTotalStocks() * markPrice;
-        long pendingBuyStocks = orderBook.getBuyOrders().stream()
+        long pendingBuyStocks = queryBuyOrdersAtCareerCallsite(
+                OrderBook.CareerOrderBookQueryCallsite.RETAIL_DECISION_PENDING_BUY).stream()
                 .filter(order -> order.getTrader() == this)
                 .mapToLong(Order::getVolume)
                 .sum();
@@ -1370,11 +1811,33 @@ public class RetailInvestorAI implements Trader {
 
     private void refreshOwnOrders() {
         List<Order> ownOrders = new ArrayList<>();
-        ownOrders.addAll(orderBook.getBuyOrders().stream().filter(o -> o.getTrader() == this).toList());
-        ownOrders.addAll(orderBook.getSellOrders().stream().filter(o -> o.getTrader() == this).toList());
+        ownOrders.addAll(queryBuyOrdersAtCareerCallsite(
+                OrderBook.CareerOrderBookQueryCallsite.RETAIL_DECISION_REFRESH_OWN_BUY)
+                .stream().filter(o -> o.getTrader() == this).toList());
+        ownOrders.addAll(querySellOrdersAtCareerCallsite(
+                OrderBook.CareerOrderBookQueryCallsite.RETAIL_DECISION_REFRESH_OWN_SELL)
+                .stream().filter(o -> o.getTrader() == this).toList());
         for (Order order : ownOrders) {
-            orderBook.cancelOrder(order.getId());
-            orderAges.remove(order.getId());
+            boolean cancelled = orderBook.cancelOrder(order.getId());
+            if (cancelled || model == null || !model.isCareerSession()) {
+                orderAges.remove(order.getId());
+            }
+        }
+    }
+
+    private List<Order> queryBuyOrdersAtCareerCallsite(
+            OrderBook.CareerOrderBookQueryCallsite callsite) {
+        try (OrderBook.CareerOrderBookQueryCallsiteScope ignored =
+                orderBook.beginCareerOrderBookQueryCallsite(callsite)) {
+            return orderBook.getBuyOrders();
+        }
+    }
+
+    private List<Order> querySellOrdersAtCareerCallsite(
+            OrderBook.CareerOrderBookQueryCallsite callsite) {
+        try (OrderBook.CareerOrderBookQueryCallsiteScope ignored =
+                orderBook.beginCareerOrderBookQueryCallsite(callsite)) {
+            return orderBook.getSellOrders();
         }
     }
 
@@ -1443,9 +1906,9 @@ public class RetailInvestorAI implements Trader {
      */
     private double 智能決定買入價格(double suggestedPrice, double currentPrice) {
         // 獲取市場分析數據
-        double sma = model.getMarketAnalyzer().calculateSMA();
-        double rsi = model.getMarketAnalyzer().getRSI();
-        double volatility = model.getMarketAnalyzer().getVolatility();
+        double sma = model.calculateMarketSmaForActor();
+        double rsi = model.getMarketRsiForActor();
+        double volatility = model.getCachedMarketVolatilityForActor();
 
         logger.debug(String.format(
                 "散戶%s 智能買入定價開始：當前價格=%.2f, 建議價格=%.2f, SMA=%.2f, RSI=%.2f, 波動性=%.4f",
@@ -1605,9 +2068,9 @@ public class RetailInvestorAI implements Trader {
      */
     private double 智能決定賣出價格(double suggestedPrice, double currentPrice) {
         // 獲取市場分析數據
-        double sma = model.getMarketAnalyzer().calculateSMA();
-        double rsi = model.getMarketAnalyzer().getRSI();
-        double volatility = model.getMarketAnalyzer().getVolatility();
+        double sma = model.calculateMarketSmaForActor();
+        double rsi = model.getMarketRsiForActor();
+        double volatility = model.getCachedMarketVolatilityForActor();
 
         logger.debug(String.format(
                 "散戶%s 智能賣出定價開始：當前價格=%.2f, 建議價格=%.2f, SMA=%.2f, RSI=%.2f, 波動性=%.4f",
@@ -1770,8 +2233,8 @@ public class RetailInvestorAI implements Trader {
         // 指標倉位縮放：MACD 多頭偏 >0 放大、空頭 <0 縮小；K>80 減倉，K<20 放大
         double techScale = 1.0;
         try {
-            double macdHist = model.getLastMacdHist();
-            double k = model.getLastK();
+            double macdHist = model.readLastMacdHistForActor();
+            double k = model.readLastKForActor();
             if (!Double.isNaN(macdHist)) {
                 techScale *= (1.0 + Math.max(-0.2, Math.min(0.2, macdHist * 0.5))); // ±20%
             }
@@ -1876,6 +2339,28 @@ public class RetailInvestorAI implements Trader {
         } catch (Exception ignore) { logOptionalFailure(ignore); }
     }
 
+    private void assertCareerDecisionMutationAdmitted() {
+        assertCareerDecisionMutationAdmitted(model);
+    }
+
+    private void assertCareerDecisionMutationAdmitted(StockMarketModel requestedModel) {
+        StockMarketModel owner = model;
+        boolean careerRequested = requestedModel != null && requestedModel.isCareerSession();
+        if ((owner == null || !owner.isCareerSession()) && !careerRequested) return;
+        if (owner == null || !owner.isCareerSession() || requestedModel != owner) {
+            throw new IllegalStateException("Career retail decision must use its bound model");
+        }
+        owner.assertCareerOrderAdmissionAllowed(
+                StockMarketModel.CareerOrderMutation.PROCESS_ORDERS, null, this);
+    }
+
+    private void assertCareerTradeMutationAdmitted() {
+        if (model != null && model.isCareerSession()) {
+            model.assertCareerOrderAdmissionAllowed(
+                    StockMarketModel.CareerOrderMutation.RECORD_TRANSACTION, null, this);
+        }
+    }
+
     /**
      * 是否忽略門檻
      */
@@ -1927,6 +2412,25 @@ public class RetailInvestorAI implements Trader {
      */
     public double getSellThreshold() {
         return sellThreshold;
+    }
+
+    /** Package-local RNG ownership seam for the model continuation registry. */
+    Random gameplayRandom() {
+        if (model != null && model.isCareerSession()) {
+            throw new IllegalStateException("Career retail gameplay RNG is owned by the model registry");
+        }
+        return random;
+    }
+
+    /** Profile initialization stream; it is captured even though production use is constructor-only. */
+    Random profileRandom() {
+        if (model != null && model.isCareerSession()) {
+            if (careerProfileRandomTransferred) {
+                throw new IllegalStateException("Career retail profile RNG was already transferred");
+            }
+            careerProfileRandomTransferred = true;
+        }
+        return randProfile;
     }
 
     /**
@@ -2056,16 +2560,24 @@ public class RetailInvestorAI implements Trader {
      * 取消過時或不合理的訂單
      */
     private void cancelOutdatedOrders() {
-        if (orderBook == null || model == null) return;
+        if (orderBook == null) return;
+
+        Stock currentStock = stock;
+        if (currentStock == null && model != null && !model.isCareerSession()) {
+            currentStock = model.getStock();
+        }
+        if (currentStock == null) return;
         
-        double currentPrice = model.getStock().getPrice();
+        double currentPrice = currentStock.getPrice();
         java.util.List<Order> myOrders = new java.util.ArrayList<>();
         
         // 收集所有自己的訂單
-        myOrders.addAll(orderBook.getBuyOrders().stream()
+        myOrders.addAll(queryBuyOrdersAtCareerCallsite(
+                OrderBook.CareerOrderBookQueryCallsite.RETAIL_DECISION_STALE_CANCEL_BUY).stream()
             .filter(o -> o.getTrader() == this)
             .collect(Collectors.toList()));
-        myOrders.addAll(orderBook.getSellOrders().stream()
+        myOrders.addAll(querySellOrdersAtCareerCallsite(
+                OrderBook.CareerOrderBookQueryCallsite.RETAIL_DECISION_STALE_CANCEL_SELL).stream()
             .filter(o -> o.getTrader() == this)
             .collect(Collectors.toList()));
 
@@ -2101,12 +2613,14 @@ public class RetailInvestorAI implements Trader {
             
             // 執行取消
             if (shouldCancel) {
-                orderBook.cancelOrder(order.getId());
-                orderAges.remove(order.getId());
-                logger.info(String.format(
-                    "【散戶訂單取消】%s %s訂單，價格=%.2f，原因=%s",
-                    traderID, order.getType(), order.getPrice(), reason
-                ), "RETAIL_ORDER_CANCEL");
+                boolean cancelled = orderBook.cancelOrder(order.getId());
+                if (cancelled || model == null || !model.isCareerSession()) {
+                    orderAges.remove(order.getId());
+                    logger.info(String.format(
+                        "【散戶訂單取消】%s %s訂單，價格=%.2f，原因=%s",
+                        traderID, order.getType(), order.getPrice(), reason
+                    ), "RETAIL_ORDER_CANCEL");
+                }
             }
         }
     }

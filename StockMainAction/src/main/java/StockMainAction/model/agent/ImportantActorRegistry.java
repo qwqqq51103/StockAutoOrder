@@ -1,5 +1,6 @@
 package StockMainAction.model.agent;
 
+import StockMainAction.model.StockMarketModel;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -57,7 +58,23 @@ public final class ImportantActorRegistry {
         this.descriptors = List.copyOf(copy);
     }
 
+    /**
+     * Retained for source and binary linkage only. Canonical identities require
+     * an active model-construction capability and are never available without
+     * a session owner.
+     */
+    @Deprecated
     public static ImportantActorRegistry defaults() {
+        throw new IllegalStateException(
+                "Canonical actor registry creation requires model bootstrap capability");
+    }
+
+    /** Called only while a StockMarketModel consumes its private bootstrap capability. */
+    public static ImportantActorRegistry createDefaultsForModelBootstrap(
+            StockMarketModel model,
+            StockMarketModel.ImportantActorRegistryBootstrapCapability capability) {
+        Objects.requireNonNull(model, "model");
+        Objects.requireNonNull(capability, "capability").consumeFor(model);
         return new ImportantActorRegistry(List.of(
                 descriptor(
                         "actor.lin_guo_xiong",

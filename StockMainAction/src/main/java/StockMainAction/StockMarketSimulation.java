@@ -3,10 +3,13 @@ package StockMainAction;
 import StockMainAction.controller.StockMarketController;
 import StockMainAction.model.StockMarketModel;
 import StockMainAction.model.game.GameSettings;
+import StockMainAction.persistence.session.GameSessionRuntime;
 import StockMainAction.util.logging.LogViewerWindow;
 import StockMainAction.util.logging.MarketLogger;
 import StockMainAction.view.ControlView;
 import StockMainAction.view.MainView;
+import StockMainAction.view.ui.UiThemeBootstrap;
+import StockMainAction.view.trading.TradingDesktopLayoutTraceDiagnostics;
 import java.time.Clock;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
@@ -27,16 +30,13 @@ public class StockMarketSimulation {
      */
     public static void main(String[] args) {
         logger.info("股票市場模擬程式啟動", "APPLICATION_START");
+        TradingDesktopLayoutTraceDiagnostics.registerApplicationMainClass(
+                StockMarketSimulation.class.getName());
 
-        // 設定現代化 LookAndFeel（FlatLaf 若可用，否則退回系統 LAF）
-        try {
-            UIManager.setLookAndFeel("com.formdev.flatlaf.FlatDarkLaf");
-        } catch (Exception ignore) {
-            try {
-                UIManager.setLookAndFeel(UIManager.getSystemLookAndFeelClassName());
-            } catch (Exception ex) {
-                System.err.println("無法套用系統外觀，將使用 Swing 預設外觀：" + ex.getMessage());
-            }
+        // Look-and-feel policy is centralized so every desktop entry point uses
+        // the same product default and fallback behavior.
+        if (!UiThemeBootstrap.installDefault()) {
+            System.err.println("無法套用系統外觀，將使用 Swing 預設外觀");
         }
 
         // 使用Swing的事件分派線程初始化UI
@@ -44,7 +44,9 @@ public class StockMarketSimulation {
             try {
                 GameSettings settings = GameSettings.load(args);
                 // 1. 建立模型 (Model) - 包含所有業務邏輯和數據
-                StockMarketModel model = new StockMarketModel(settings.getSeed(), Clock.systemUTC());
+                StockMarketModel model = StockMarketModel.createProductionSession(
+                        settings.getSeed(), Clock.systemUTC(), settings.getMode());
+                GameSessionRuntime sessionRuntime = new GameSessionRuntime(model);
                 logger.info("市場模型初始化完成", "APPLICATION_START");
 
                 // 2. 建立視圖 (View) - 用戶界面組件
@@ -53,11 +55,16 @@ public class StockMarketSimulation {
                 logger.info("界面視圖初始化完成", "APPLICATION_START");
 
                 // 3. 建立控制器 (Controller) - 連接模型和視圖
-                StockMarketController controller = new StockMarketController(model, mainView, controlView, settings);
+                StockMarketController controller = new StockMarketController(
+                        sessionRuntime, mainView, controlView, settings);
                 logger.info("控制器初始化完成", "APPLICATION_START");
 
                 // 4. 顯示視圖
-                mainView.dockControlView(controlView);
+                // ControlView remains available as a debug/rollback surface,
+                // but the accepted Trading Desktop is the player-facing shell.
+                // Do not dock the legacy control surface into the production
+                // trading workspace; doing so would consume its responsive
+                // width at normal desktop sizes.
                 mainView.setVisible(true);
 
                 // 5. 開啟日誌查看器

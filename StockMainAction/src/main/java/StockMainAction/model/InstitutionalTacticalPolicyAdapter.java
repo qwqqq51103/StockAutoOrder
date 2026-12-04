@@ -1,5 +1,6 @@
 package StockMainAction.model;
 
+import StockMainAction.model.CareerNamedInstitutionalTacticalOwnerSnapshot;
 import StockMainAction.model.agent.AgentRuntimeContext;
 import StockMainAction.model.agent.policy.AgentTacticalPolicy;
 import StockMainAction.model.core.OrderType;
@@ -39,6 +40,45 @@ public class InstitutionalTacticalPolicyAdapter implements AgentTacticalPolicy {
     public synchronized InstitutionalDecision decisionFor(int tick) {
         return lastDecisionTick == tick ? lastDecision : null;
     }
+
+    /** Exact detached owner cut; the model supplies the adapter-local one-use authority. */
+    synchronized CareerOwnerRawState captureCareerOwnerState(
+            StockMarketModel.CareerInstitutionalTacticalAdapterCapturePermit permit) {
+        Objects.requireNonNull(permit, "permit").consumeFor(this);
+        CareerOwnerRawState result = new CareerOwnerRawState(lastDecision, lastDecisionTick);
+        permit.assertConsumedActiveFor(this);
+        return result;
+    }
+
+    synchronized void restoreCareerOwnerState(
+            CareerNamedInstitutionalTacticalOwnerSnapshot.TacticalCacheState restored,
+            int simulationTick) {
+        Objects.requireNonNull(restored, "restored");
+        if (simulationTick < 0 || restored.lastDecisionTick() < -1
+                || restored.lastDecisionTick() > simulationTick
+                || (restored.lastDecision() == null) != (restored.lastDecisionTick() == -1)) {
+            throw new IllegalArgumentException(
+                    "Career Institutional tactical cache tick/state is invalid");
+        }
+        CareerNamedInstitutionalTacticalOwnerSnapshot.DecisionState state =
+                restored.lastDecision();
+        lastDecision = state == null ? null : new InstitutionalDecision(
+                state.scoredDirection(), state.action(), state.actionable(), state.score(),
+                state.actionChance(), state.confidence(), state.cashRatio(),
+                state.eventActivity(), state.eventVolumeMultiplier(), state.eventAggression(),
+                state.quantity(), state.quantityRatio(), state.orderType(), state.price(),
+                state.priceOffsetTicks(), state.reason(), state.status(), state.cooldownTicks(),
+                state.cooldownCommit(), state.eventSuppressed(), state.randomDrawCount());
+        lastDecisionTick = restored.lastDecisionTick();
+        if (!CareerNamedInstitutionalTacticalOwnerSnapshot.TacticalCacheState
+                .copyOf(new CareerOwnerRawState(lastDecision, lastDecisionTick))
+                .equals(restored)) {
+            throw new IllegalStateException(
+                    "Career Institutional tactical cache readback failed");
+        }
+    }
+
+    record CareerOwnerRawState(InstitutionalDecision lastDecision, int lastDecisionTick) { }
 
     public static TacticalAssessment adapt(InstitutionalDecision decision, int observedTick) {
         Objects.requireNonNull(decision, "decision");

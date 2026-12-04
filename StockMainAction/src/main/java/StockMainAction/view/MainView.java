@@ -5,6 +5,7 @@ package StockMainAction.view;
 import StockMainAction.model.core.OrderBook;
 import StockMainAction.model.core.Transaction;
 import StockMainAction.model.StockMarketModel;
+import StockMainAction.persistence.session.GameSessionRuntime;
 import StockMainAction.devtools.workflow.integration.ControlCenterLauncher;
 import StockMainAction.model.strategy.CandlePatternAnalyzer;
 import StockMainAction.util.logging.LogViewerWindow;
@@ -44,8 +45,17 @@ import StockMainAction.view.main.TechnicalIndicatorPanelFactory;
 import StockMainAction.view.main.UiThemeManager;
 import StockMainAction.view.main.VisibleVolumeRangeCalculator;
 import StockMainAction.view.main.VolumeSeriesLifecycle;
+import StockMainAction.view.ui.UiTokens;
 import StockMainAction.view.swing.UiUpdateCoordinator;
 import StockMainAction.view.swing.WindowSizing;
+import StockMainAction.view.formal.FormalTradingScreenPanel;
+import StockMainAction.view.trading.TradingDesktopPanel;
+import StockMainAction.view.trading.TradingDesktopLayoutTrace;
+import StockMainAction.view.trading.TradingDesktopLayoutTraceDiagnostics;
+import StockMainAction.view.trading.SessionMenuCommand;
+import StockMainAction.application.formal.FormalTradingCommandGateway;
+import StockMainAction.application.formal.FormalTradingQueryFacade;
+import StockMainAction.application.formal.FormalTradingSaveFacade;
 import org.jfree.chart.ChartFactory;
 import org.jfree.chart.ChartPanel;
 import org.jfree.chart.JFreeChart;
@@ -90,6 +100,7 @@ import java.util.List;
 import java.util.ArrayList;
 import java.util.Map;
 import java.util.HashMap;
+import java.util.Objects;
 import javax.swing.event.ChangeListener;
 import java.text.SimpleDateFormat;
 import java.text.DecimalFormat;
@@ -97,6 +108,7 @@ import java.text.NumberFormat;
 import java.util.Date;
 import java.util.concurrent.atomic.AtomicReference;
 import java.nio.file.Path;
+import java.io.IOException;
 // [UI] 內外盤分析大圖
 import javax.swing.border.EmptyBorder;
 
@@ -106,6 +118,7 @@ import javax.swing.border.EmptyBorder;
 public class MainView extends JFrame {
 
     private static final MarketLogger LOGGER = MarketLogger.getInstance();
+    private static final String FORMAL_TRADING_TAB_TITLE = "正式交易";
 
     private static void reportUiFailure(Throwable failure) {
         LOGGER.debugThrottled("主畫面選配更新失敗：" + failure.getMessage(),
@@ -419,7 +432,7 @@ public class MainView extends JFrame {
     private final java.util.ArrayDeque<TapeEvent> pendingTapeEvents = new java.util.ArrayDeque<>();
     private static final int MAX_PENDING_TAPE_EVENTS = 500;
     private record TapeEvent(boolean buyerInitiated, double price, int volume,
-            double bestBid, double bestAsk) { }
+            double bestBid, double bestAsk, boolean slippageAvailable) { }
     // 散戶資訊表
     private JTable retailInfoTable;
     private javax.swing.table.DefaultTableModel retailInfoTableModel;
@@ -438,6 +451,10 @@ public class MainView extends JFrame {
     private int lastTimeStep = -1;
     private boolean isDarkTheme = false;  // 預設為明亮主題
     private final Path pdccProjectRoot;
+    private FormalTradingScreenPanel formalTradingScreenPanel;
+    private TradingDesktopPanel productionTradingDesktopPanel;
+    private JMenuItem exportLayoutTraceItem;
+    private JMenuItem clearLayoutTraceItem;
 
     private final int maxDataPoints = 100; // 限制圖表數據點數量
     // 新增：K線與成交量最大保留數，避免無限增長
@@ -489,6 +506,14 @@ public class MainView extends JFrame {
         pendingVolumeUpdates.close();
         uiUpdates.close();
         chartUpdates.close();
+        if (formalTradingScreenPanel != null) {
+            formalTradingScreenPanel.close();
+            formalTradingScreenPanel = null;
+        }
+        if (productionTradingDesktopPanel != null) {
+            productionTradingDesktopPanel.close();
+            productionTradingDesktopPanel = null;
+        }
         super.dispose();
     }
 
@@ -626,11 +651,33 @@ public class MainView extends JFrame {
         showGridItem.addActionListener(e -> toggleGridLines(showGridItem.isSelected()));
         viewMenu.add(showGridItem);
 
+        JMenu sessionMenu = new JMenu("遊戲");
+        JMenuItem saveSessionItem = new JMenuItem("儲存遊戲…");
+        saveSessionItem.addActionListener(e -> promptSessionCommand(SessionMenuCommand.SAVE));
+        JMenuItem loadSessionItem = new JMenuItem("載入遊戲…");
+        loadSessionItem.addActionListener(e -> promptSessionCommand(SessionMenuCommand.LOAD));
+        JMenuItem refreshTradingItem = new JMenuItem("重新整理交易畫面");
+        refreshTradingItem.addActionListener(e -> refreshFormalTradingScreen());
+        sessionMenu.add(saveSessionItem);
+        sessionMenu.add(loadSessionItem);
+        sessionMenu.addSeparator();
+        sessionMenu.add(refreshTradingItem);
+
         // 創建工具選單
         JMenu toolsMenu = new JMenu("工具");
         JMenuItem resetChartsItem = new JMenuItem("重置所有圖表");
         resetChartsItem.addActionListener(e -> resetAllCharts((JPanel) tabbedPane.getSelectedComponent()));
         toolsMenu.add(resetChartsItem);
+
+        if (layoutTraceMenuEnabled()) {
+            exportLayoutTraceItem = new JMenuItem("匯出版面追蹤…");
+            exportLayoutTraceItem.addActionListener(e -> exportProductionLayoutTrace());
+            clearLayoutTraceItem = new JMenuItem("清除版面追蹤");
+            clearLayoutTraceItem.addActionListener(e -> clearProductionLayoutTrace());
+            toolsMenu.addSeparator();
+            toolsMenu.add(exportLayoutTraceItem);
+            toolsMenu.add(clearLayoutTraceItem);
+        }
 
         openLogViewerItem = new JMenuItem("開啟日誌查看器");
         openLogViewerItem.addActionListener(e -> LogViewerWindow.openOrFocus());
@@ -668,6 +715,7 @@ public class MainView extends JFrame {
 
         // 添加所有選單到選單欄
         menuBar.add(viewMenu);
+        menuBar.add(sessionMenu);
         menuBar.add(toolsMenu);
         menuBar.add(helpMenu);
 
@@ -754,7 +802,7 @@ public class MainView extends JFrame {
         Runnable task = () -> {
             JPanel dockPanel = controlView.getDockPanel();
             dockPanel.setBorder(BorderFactory.createCompoundBorder(
-                    BorderFactory.createMatteBorder(0, 1, 0, 0, new Color(210, 210, 210)),
+                    BorderFactory.createMatteBorder(0, 1, 0, 0, UiTokens.currentPalette().border()),
                     BorderFactory.createEmptyBorder(0, 0, 0, 0)));
             dockPanel.setMinimumSize(new Dimension(360, 620));
             dockPanel.setPreferredSize(new Dimension(430, 760));
@@ -1352,6 +1400,172 @@ public class MainView extends JFrame {
             if (candleChart != null) return candleChart.getXYPlot();
         } catch (Exception ignore) { reportUiFailure(ignore); }
         return null;
+    }
+
+    /**
+     * Installs the accepted Trading Desktop as the production player-facing
+     * tab.  The legacy formal screen remains available through the overload
+     * below for rollback and compatibility tests.
+     */
+    public void installProductionTradingDesktop(GameSessionRuntime runtime,
+            FormalTradingQueryFacade queryFacade, FormalTradingCommandGateway commandGateway) {
+        installProductionTradingDesktop(runtime, queryFacade, commandGateway, null);
+    }
+
+    public void installProductionTradingDesktop(GameSessionRuntime runtime,
+            FormalTradingQueryFacade queryFacade,
+            FormalTradingCommandGateway commandGateway,
+            FormalTradingSaveFacade saveFacade) {
+        Objects.requireNonNull(runtime, "runtime");
+        Objects.requireNonNull(queryFacade, "queryFacade");
+        Objects.requireNonNull(commandGateway, "commandGateway");
+        Runnable task = () -> {
+            removeFormalTradingPanels();
+            productionTradingDesktopPanel = new TradingDesktopPanel(
+                    runtime, queryFacade, commandGateway, saveFacade);
+            mainTabRegistry.put(FORMAL_TRADING_TAB_TITLE, productionTradingDesktopPanel);
+            tabbedPane.insertTab(FORMAL_TRADING_TAB_TITLE, null, productionTradingDesktopPanel,
+                    "Production Trading Desktop", 0);
+            tabbedPane.setSelectedComponent(productionTradingDesktopPanel);
+            revalidate();
+            repaint();
+            TradingDesktopLayoutTraceDiagnostics.printStartupEvidence(
+                    this, getJMenuBar(), productionTradingDesktopPanel,
+                    exportLayoutTraceItem != null);
+        };
+        if (SwingUtilities.isEventDispatchThread()) task.run();
+        else SwingUtilities.invokeLater(task);
+    }
+
+    /** Installs the legacy formal Phase 3A screen for rollback/compatibility. */
+    public void installFormalTradingScreen(FormalTradingQueryFacade queryFacade,
+            FormalTradingCommandGateway commandGateway) {
+        Runnable task = () -> {
+            removeFormalTradingPanels();
+            formalTradingScreenPanel = new FormalTradingScreenPanel(queryFacade, commandGateway);
+            mainTabRegistry.put(FORMAL_TRADING_TAB_TITLE, formalTradingScreenPanel);
+            tabbedPane.insertTab(FORMAL_TRADING_TAB_TITLE, null, formalTradingScreenPanel,
+                    "Phase 3A formal query／command screen", 0);
+            tabbedPane.setSelectedComponent(formalTradingScreenPanel);
+            revalidate();
+            repaint();
+        };
+        if (SwingUtilities.isEventDispatchThread()) task.run();
+        else SwingUtilities.invokeLater(task);
+    }
+
+    /** Requests one bounded detached projection refresh for the formal screen. */
+    public void refreshFormalTradingScreen() {
+        if (productionTradingDesktopPanel != null) {
+            productionTradingDesktopPanel.requestRefresh();
+        } else if (formalTradingScreenPanel != null) {
+            formalTradingScreenPanel.requestRefresh();
+        }
+    }
+
+    /** Invalidates pending old-session UI work after atomic session publish. */
+    public void rebindFormalTradingScreen() {
+        // TradingDesktopPanel is itself a GameSessionRuntime.SessionListener;
+        // calling its explicit rebind hook here would increment its epoch twice.
+        if (productionTradingDesktopPanel == null && formalTradingScreenPanel != null) {
+            formalTradingScreenPanel.rebindAfterSessionPublish();
+        }
+    }
+
+    /** Reports whether the production research editor contains an unsubmitted draft. */
+    public boolean hasUnsubmittedPlayerResearchDraft() {
+        return productionTradingDesktopPanel != null
+                && productionTradingDesktopPanel.hasUnsubmittedResearchDraft();
+    }
+
+    private void removeFormalTradingPanels() {
+        if (formalTradingScreenPanel != null) {
+            int existingIndex = tabbedPane.indexOfComponent(formalTradingScreenPanel);
+            if (existingIndex >= 0) tabbedPane.removeTabAt(existingIndex);
+            formalTradingScreenPanel.close();
+            formalTradingScreenPanel = null;
+        }
+        if (productionTradingDesktopPanel != null) {
+            int existingIndex = tabbedPane.indexOfComponent(productionTradingDesktopPanel);
+            if (existingIndex >= 0) tabbedPane.removeTabAt(existingIndex);
+            productionTradingDesktopPanel.close();
+            productionTradingDesktopPanel = null;
+        }
+        mainTabRegistry.remove(FORMAL_TRADING_TAB_TITLE);
+    }
+
+    private void promptSessionCommand(SessionMenuCommand command) {
+        if (productionTradingDesktopPanel == null) {
+            appendToInfoArea("正式交易畫面尚未啟用。", InfoType.WARNING);
+            return;
+        }
+        productionTradingDesktopPanel.openSaveManager(this, command);
+    }
+
+    static boolean layoutTraceMenuEnabled() {
+        return TradingDesktopLayoutTrace.propertyEnabled();
+    }
+
+    private void exportProductionLayoutTrace() {
+        if (productionTradingDesktopPanel == null
+                || !productionTradingDesktopPanel.layoutTraceEnabled()) {
+            JOptionPane.showMessageDialog(this,
+                    "正式交易畫面的版面追蹤尚未啟用。",
+                    "版面追蹤", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        JFileChooser chooser = new JFileChooser();
+        chooser.setDialogTitle("匯出版面追蹤");
+        chooser.setSelectedFile(new java.io.File("trading-desktop-layout-trace.txt"));
+        if (chooser.showSaveDialog(this) != JFileChooser.APPROVE_OPTION) return;
+        try {
+            exportProductionLayoutTraceTo(chooser.getSelectedFile().toPath());
+        } catch (IOException exception) {
+            JOptionPane.showMessageDialog(this,
+                    "版面追蹤匯出失敗：" + exception.getMessage(),
+                    "版面追蹤", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
+    private void exportProductionLayoutTraceTo(Path target) throws IOException {
+        if (productionTradingDesktopPanel == null
+                || !productionTradingDesktopPanel.layoutTraceEnabled()) {
+            throw new IllegalStateException("正式交易畫面的版面追蹤尚未啟用。");
+        }
+        // Resolve the field at action time so a replaced active panel is never
+        // confused with a detached demo/test tracer.
+        productionTradingDesktopPanel.exportLayoutTrace(target);
+    }
+
+    private void clearProductionLayoutTrace() {
+        if (productionTradingDesktopPanel == null
+                || !productionTradingDesktopPanel.layoutTraceEnabled()) {
+            JOptionPane.showMessageDialog(this,
+                    "正式交易畫面的版面追蹤尚未啟用。",
+                    "版面追蹤", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        productionTradingDesktopPanel.clearLayoutTrace();
+    }
+
+    /** Package-private evidence seam for native trace enablement tests. */
+    JMenuItem layoutTraceExportItemForTest() {
+        return exportLayoutTraceItem;
+    }
+
+    /** Package-private evidence seam for the developer trace clear action. */
+    JMenuItem layoutTraceClearItemForTest() {
+        return clearLayoutTraceItem;
+    }
+
+    /** Package-private evidence seam for active production panel tests. */
+    TradingDesktopPanel productionTradingDesktopPanelForTest() {
+        return productionTradingDesktopPanel;
+    }
+
+    /** Package-private evidence seam that uses the same active-panel export path. */
+    void exportLayoutTraceToForTest(Path target) throws IOException {
+        exportProductionLayoutTraceTo(target);
     }
 
     private XYPlot getVolumePlot() {
@@ -4374,12 +4588,16 @@ public class MainView extends JFrame {
             top.add(ratioLabel); top.add(rateLabel); top.add(slipLabel); top.add(avgVolLabel); top.add(streakLabel);
             add(top, BorderLayout.NORTH);
         }
-        public void pushTrade(boolean buyerInitiated, double price, int volume, double bestBid, double bestAsk){
+        public void pushTrade(boolean buyerInitiated, double price, int volume,
+                double bestBid, double bestAsk, boolean slippageAvailable){
             String side = buyerInitiated ? "買" : "賣";
-            double slipAbs = Math.abs(buyerInitiated ? (price - bestAsk) : (bestBid - price));
-            long timestamp = metrics.record(buyerInitiated, volume, slipAbs);
+            double slipAbs = slippageAvailable
+                    ? Math.abs(buyerInitiated ? (price - bestAsk) : (bestBid - price)) : 0.0;
+            long timestamp = metrics.record(buyerInitiated, volume, slipAbs, slippageAvailable);
             String t = new java.text.SimpleDateFormat("HH:mm:ss").format(new java.util.Date(timestamp));
-            model.add(0, String.format("%s  %s  價:%.2f  量:%d  滑價:%.2f", t, side, price, volume, slipAbs));
+            String slippageText = slippageAvailable ? String.format("%.2f", slipAbs) : "--";
+            model.add(0, String.format("%s  %s  價:%.2f  量:%d  滑價:%s",
+                    t, side, price, volume, slippageText));
             while(model.size()>300) model.removeElementAt(model.size()-1);
             recompute();
             // 大單標記：若超門檻，於主圖加一點
@@ -4406,24 +4624,32 @@ public class MainView extends JFrame {
             if (stats.tradeCount() == 0){ ratioLabel.setText("買/賣比: -- / --"); rateLabel.setText("近10s: 0.0 筆/秒  0 量/秒"); slipLabel.setText("均滑價: --"); avgVolLabel.setText("均量: --"); streakLabel.setText("最大連續: --"); return; }
             ratioLabel.setText(String.format("買/賣比: %.1f%% / %.1f%%", stats.buyPercentage(), stats.sellPercentage()));
             rateLabel.setText(String.format("近10s: %.2f 筆/秒  %,d 量/秒", stats.tradesPerSecond(), Math.round(stats.volumePerSecond())));
-            slipLabel.setText(String.format("均滑價: %.2f", stats.averageSlippage()));
+            slipLabel.setText(Double.isFinite(stats.averageSlippage())
+                    ? String.format("均滑價: %.2f", stats.averageSlippage())
+                    : "均滑價: --");
             avgVolLabel.setText(String.format("均量: %.1f", stats.averageVolume()));
             streakLabel.setText(String.format("最大連續: 買%d / 賣%d", stats.maximumBuyStreak(), stats.maximumSellStreak()));
         }
     }
 
-    // 對外公開：控制器可直接推送逐筆到 Tape
-    public void recordInOutTransaction(Transaction transaction) {
-        if (!disposed && orderBookView != null) orderBookView.recordTransaction(transaction);
+    // 僅接收公開成交純量，不把完整 Transaction 傳入 View。
+    public void recordInOutTrade(boolean buyerInitiated, int volume) {
+        if (!disposed && orderBookView != null) orderBookView.recordTrade(buyerInitiated, volume);
     }
 
     public void pushTapeTrade(boolean buyerInitiated, double price, int volume, double bestBid, double bestAsk){
+        pushTapeTrade(buyerInitiated, price, volume, bestBid, bestAsk, true);
+    }
+
+    public void pushTapeTrade(boolean buyerInitiated, double price, int volume,
+            double bestBid, double bestAsk, boolean slippageAvailable){
         synchronized (pendingTapeEvents) {
             if (disposed) return;
             if (pendingTapeEvents.size() >= MAX_PENDING_TAPE_EVENTS) {
                 pendingTapeEvents.removeFirst();
             }
-            pendingTapeEvents.addLast(new TapeEvent(buyerInitiated, price, volume, bestBid, bestAsk));
+            pendingTapeEvents.addLast(new TapeEvent(buyerInitiated, price, volume,
+                    bestBid, bestAsk, slippageAvailable));
         }
         uiUpdates.submit("trade-tape", this::flushTapeTrades);
     }
@@ -4437,7 +4663,7 @@ public class MainView extends JFrame {
         }
         for (TapeEvent event : batch) {
             tapePanel.pushTrade(event.buyerInitiated(), event.price(), event.volume(),
-                    event.bestBid(), event.bestAsk());
+                    event.bestBid(), event.bestAsk(), event.slippageAvailable());
         }
     }
     
@@ -4463,16 +4689,27 @@ public class MainView extends JFrame {
     private void refreshMarketStats(){
         try {
             if (marketStatsLabel == null || model == null) return;
-            java.util.List<Transaction> recent = model.getRecentTransactions(60);
+            StockMainAction.model.intelligence.PublicMarketTradeFacts tradeFacts =
+                    model.capturePublicMarketTradeFacts();
+            if (tradeFacts.availability()
+                    != StockMainAction.model.intelligence.FactAvailability.AVAILABLE) {
+                marketStatsLabel.setText("指標: 公開成交資料不可用");
+                return;
+            }
+            java.util.List<StockMainAction.model.intelligence.PublicMarketTradeFacts.TradeSample> recent =
+                    tradeFacts.trades();
             if (recent.isEmpty()) {
                 marketStatsLabel.setText("指標: In/Out --/--  Δ --  失衡 --  TPS -- VPS --");
                 return;
             }
             long inVol=0,outVol=0,vol=0;
             int buyTicks=0,sellTicks=0;
-            for (Transaction t: recent){
-                vol += t.getVolume();
-                if (t.isBuyerInitiated()) { outVol += t.getVolume(); buyTicks++; } else { inVol += t.getVolume(); sellTicks++; }
+            int start = Math.max(0, recent.size() - 60);
+            for (int i = start; i < recent.size(); i++) {
+                StockMainAction.model.intelligence.PublicMarketTradeFacts.TradeSample trade = recent.get(i);
+                vol += trade.volume();
+                if (trade.buyerInitiated()) { outVol += trade.volume(); buyTicks++; }
+                else { inVol += trade.volume(); sellTicks++; }
             }
             int tot = (int)Math.max(1, inVol + outVol);
             int inPct = (int)Math.round(inVol * 100.0 / tot);
@@ -5374,6 +5611,9 @@ public class MainView extends JFrame {
 
         // 更新所有組件
         SwingUtilities.updateComponentTreeUI(this);
+        if (productionTradingDesktopPanel != null) {
+            productionTradingDesktopPanel.applyPalette();
+        }
 
         // 更新圖表顏色
         updateChartsTheme(isDarkTheme);

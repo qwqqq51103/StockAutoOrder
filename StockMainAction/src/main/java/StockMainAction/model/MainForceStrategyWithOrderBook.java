@@ -12,11 +12,12 @@ import StockMainAction.model.strategy.OrderAgeTracker;
 import java.time.Clock;
 import java.util.List;
 import java.util.ArrayList;
+import java.util.Map;
 import java.util.Random;
+import StockMainAction.model.random.DeterministicRandom;
 import StockMainAction.util.logging.MarketLogger;
 import StockMainAction.util.logging.LogicAudit;
 import java.util.Arrays;
-import StockMainAction.model.core.Transaction;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -24,6 +25,13 @@ import java.util.stream.Collectors;
  * 主力策略 - 處理主力的操作策略
  */
 public class MainForceStrategyWithOrderBook implements Trader {
+
+    enum MarketLogLevel {
+        DEBUG,
+        INFO,
+        WARN,
+        ERROR
+    }
 
     private OrderBook orderBook;
     private Stock stock;
@@ -48,11 +56,105 @@ public class MainForceStrategyWithOrderBook implements Trader {
     private double volatilityWeight = 0.35;   // 波動度
     private double maxOffsetRatio = 0.10;   // 最多 ±10 %
 
-    private static final MarketLogger logger = MarketLogger.getInstance();
+    private static MarketLogger generalMarketLogger() {
+        return MarketLogger.getInstance();
+    }
 
-    private static void logOptionalFailure(Exception ex) {
+    private final MainForceMarketLogger logger = new MainForceMarketLogger();
+
+    /** Keeps the existing call shape while routing by this actor's owning model. */
+    private final class MainForceMarketLogger {
+        void debug(String message, String category) {
+            write(MarketLogLevel.DEBUG, message, category, null, 0L);
+        }
+
+        void debugThrottled(String message, String category, String key, long intervalMs) {
+            write(MarketLogLevel.DEBUG, message, category, key, intervalMs);
+        }
+
+        void info(String message, String category) {
+            write(MarketLogLevel.INFO, message, category, null, 0L);
+        }
+
+        void warn(String message, String category) {
+            write(MarketLogLevel.WARN, message, category, null, 0L);
+        }
+
+        void error(String message, String category) {
+            write(MarketLogLevel.ERROR, message, category, null, 0L);
+        }
+
+        private void write(
+                MarketLogLevel level,
+                String message,
+                String category,
+                String throttleKey,
+                long throttleIntervalMs) {
+            StockMarketModel owner = model;
+            if (owner == null) {
+                writeGeneral(level, message, category, throttleKey, throttleIntervalMs);
+                return;
+            }
+            owner.recordMainForceMarketLog(
+                    MainForceStrategyWithOrderBook.this,
+                    level,
+                    message,
+                    category,
+                    throttleKey,
+                    throttleIntervalMs);
+        }
+
+        private void writeGeneral(
+                MarketLogLevel level,
+                String message,
+                String category,
+                String throttleKey,
+                long throttleIntervalMs) {
+            switch (level) {
+                case DEBUG:
+                    if (throttleKey == null) {
+                        generalMarketLogger().debug(message, category);
+                    } else {
+                        generalMarketLogger().debugThrottled(
+                                message, category, throttleKey, throttleIntervalMs);
+                    }
+                    break;
+                case INFO:
+                    generalMarketLogger().info(message, category);
+                    break;
+                case WARN:
+                    generalMarketLogger().warn(message, category);
+                    break;
+                case ERROR:
+                    generalMarketLogger().error(message, category);
+                    break;
+                default:
+                    throw new IllegalArgumentException("Unsupported MainForce log level");
+            }
+        }
+    }
+
+    private void auditInfo(String tag, String message) {
+        StockMarketModel owner = model;
+        if (owner == null) {
+            LogicAudit.info(tag, message);
+            return;
+        }
+        owner.recordMainForceLogicAudit(this, tag, message);
+    }
+
+    private void logOptionalFailure(Exception ex) {
+        if (model != null) model.markCareerNpcDecisionCaptureInDoubt();
+        rethrowCareerPublicationFailureIfFrozen();
         logger.debugThrottled("主力策略選配訊號降級：" + ex.getMessage(),
                 "STRATEGY_FALLBACK", "main-force", 60_000);
+    }
+
+    private void rethrowCareerPublicationFailureIfFrozen() {
+        if (model != null) {
+            model.markCareerNpcDecisionCaptureInDoubt();
+            model.rethrowCareerCommittedPublicationFailureIfFrozen();
+        }
     }
 
     // ===== 主力狀態機（更像主力的操作） =====
@@ -101,10 +203,281 @@ public class MainForceStrategyWithOrderBook implements Trader {
         return phase.name();
     }
 
+    /** Raw phase for continuation capture; event presentation must not replace it. */
+    public String getPhaseNameForSnapshot() {
+        return phase.name();
+    }
+
+    /** Restore-only continuation seam for the main-force owner. */
+    public void restoreContinuationState(
+            String restoredPhase,
+            int restoredPhaseTicks,
+            int restoredCooldownTicks,
+            boolean restoredManualLock,
+            double restoredAverageCostPrice,
+            double restoredPeakTotalAssets,
+            long restoredOrderManagementCounter,
+            long restoredNextMarketEventTick,
+            double restoredTargetPrice,
+            Map<String, Long> restoredOrderAges,
+            long restoreClockMillis) {
+        if (model != null) model.assertRestoreMutationAllowed();
+        if (restoredPhase == null || restoredPhase.isBlank() || restoredPhaseTicks < 0
+                || restoredCooldownTicks < 0 || restoredOrderManagementCounter < 0
+                || restoredOrderManagementCounter > Integer.MAX_VALUE
+                || restoredNextMarketEventTick < -1 || restoredNextMarketEventTick > Integer.MAX_VALUE
+                || !Double.isFinite(restoredAverageCostPrice) || restoredAverageCostPrice < 0
+                || !Double.isFinite(restoredPeakTotalAssets) || restoredPeakTotalAssets < 0
+                || !Double.isFinite(restoredTargetPrice) || restoredTargetPrice < 0) {
+            throw new IllegalArgumentException("invalid main-force continuation state");
+        }
+        try {
+            phase = Phase.valueOf(restoredPhase);
+        } catch (IllegalArgumentException exception) {
+            throw new IllegalArgumentException("unknown main-force phase: " + restoredPhase, exception);
+        }
+        manualPhase = phase;
+        phaseTicks = restoredPhaseTicks;
+        cooldownTicks = restoredCooldownTicks;
+        manualLock = restoredManualLock;
+        averageCostPrice = restoredAverageCostPrice;
+        peakTotalAssets = restoredPeakTotalAssets > 0 ? restoredPeakTotalAssets : -1.0;
+        orderManagementCounter = (int) restoredOrderManagementCounter;
+        nextMarketEventTick = (int) restoredNextMarketEventTick;
+        targetPrice = restoredTargetPrice;
+        orderAges.restoreAgesAt(restoreClockMillis,
+                restoredOrderAges == null ? Map.of() : restoredOrderAges);
+    }
+
+    final void restoreCareerDecisionOwnerState(
+            CareerMainForceDecisionOwnerSnapshot.DecisionState restored,
+            long restoreClockMillis) {
+        java.util.Objects.requireNonNull(restored, "restored");
+        if (model != null) model.assertRestoreMutationAllowed();
+        CareerMainForceDecisionOwnerSnapshot.DecisionParameters parameters =
+                restored.parameters();
+        validateCareerDecisionParameters(parameters);
+        restoreContinuationState(restored.phase(), restored.phaseTicks(),
+                restored.cooldownTicks(), restored.manualLock(), restored.averageCostPrice(),
+                restored.peakTotalAssets(), restored.orderManagementCounter(),
+                restored.nextMarketEventTick(), restored.targetPrice(), Map.of(),
+                restoreClockMillis);
+        try {
+            manualPhase = Phase.valueOf(restored.manualPhase());
+        } catch (IllegalArgumentException exception) {
+            throw new IllegalArgumentException("unknown saved manual Main Force phase", exception);
+        }
+
+        CareerMainForceDecisionOwnerSnapshot.PhaseTiming timing = parameters.phaseTiming();
+        accumulateMinTicks = timing.accumulateMinTicks();
+        accumulateMaxTicks = timing.accumulateMaxTicks();
+        markupMinTicks = timing.markupMinTicks();
+        markupMaxTicks = timing.markupMaxTicks();
+        distributeMinTicks = timing.distributeMinTicks();
+        distributeMaxTicks = timing.distributeMaxTicks();
+        washMinTicks = timing.washMinTicks();
+        washMaxTicks = timing.washMaxTicks();
+
+        CareerMainForceDecisionOwnerSnapshot.OrderManagement management =
+                parameters.orderManagement();
+        replaceIntervalTicks = management.replaceIntervalTicks();
+        orderManagementIntervalTicks = management.intervalTicks();
+        maxDeviationIdle = management.maxDeviationIdle();
+        maxDeviationAccumulate = management.maxDeviationAccumulate();
+        maxDeviationMarkup = management.maxDeviationMarkup();
+        maxDeviationDistribute = management.maxDeviationDistribute();
+        maxDeviationWash = management.maxDeviationWash();
+        maxAgeIdleMs = management.maxAgeIdleMillis();
+        maxAgeAccumulateMs = management.maxAgeAccumulateMillis();
+        maxAgeMarkupMs = management.maxAgeMarkupMillis();
+        maxAgeDistributeMs = management.maxAgeDistributeMillis();
+        maxAgeWashMs = management.maxAgeWashMillis();
+        markupCancelBuyBelowRatio = management.markupCancelBuyBelowRatio();
+        markupCancelSellAboveRatio = management.markupCancelSellAboveRatio();
+        distributeCancelSellAboveRatio = management.distributeCancelSellAboveRatio();
+        washCancelBuyBelowRatio = management.washCancelBuyBelowRatio();
+        washCancelSellAboveRatio = management.washCancelSellAboveRatio();
+
+        CareerMainForceDecisionOwnerSnapshot.RiskModel risk = parameters.riskModel();
+        riskExposureWeight = risk.exposureWeight();
+        riskUnrealizedWeight = risk.unrealizedWeight();
+        riskDrawdownWeight = risk.drawdownWeight();
+        riskVolatilityWeight = risk.volatilityWeight();
+        riskTrendWeight = risk.trendWeight();
+        riskUnrealizedLossFull = risk.unrealizedLossFull();
+        riskDrawdownFull = risk.drawdownFull();
+        riskVolatilityFull = risk.volatilityFull();
+        riskTrendDownFull = risk.trendDownFull();
+        riskProfitReliefMax = risk.profitReliefMax();
+        riskProfitReliefSlope = risk.profitReliefSlope();
+
+        CareerMainForceDecisionOwnerSnapshot.LimitPricing pricing = parameters.limitPricing();
+        smaWeight = pricing.smaWeight();
+        rsiWeight = pricing.rsiWeight();
+        volatilityWeight = pricing.volatilityWeight();
+        maxOffsetRatio = pricing.maxOffsetRatio();
+    }
+
+    private static void validateCareerDecisionParameters(
+            CareerMainForceDecisionOwnerSnapshot.DecisionParameters parameters) {
+        var timing = parameters.phaseTiming();
+        if (timing.accumulateMinTicks() < 1
+                || timing.accumulateMaxTicks() < timing.accumulateMinTicks()
+                || timing.markupMinTicks() < 1 || timing.markupMaxTicks() < timing.markupMinTicks()
+                || timing.distributeMinTicks() < 1
+                || timing.distributeMaxTicks() < timing.distributeMinTicks()
+                || timing.washMinTicks() < 1 || timing.washMaxTicks() < timing.washMinTicks()) {
+            throw new IllegalArgumentException("invalid Career Main Force phase timing");
+        }
+        var management = parameters.orderManagement();
+        if (management.replaceIntervalTicks() < 1 || management.intervalTicks() < 1
+                || !within(management.maxDeviationIdle(), 0.0, 0.5)
+                || !within(management.maxDeviationAccumulate(), 0.0, 0.5)
+                || !within(management.maxDeviationMarkup(), 0.0, 0.5)
+                || !within(management.maxDeviationDistribute(), 0.0, 0.5)
+                || !within(management.maxDeviationWash(), 0.0, 0.5)
+                || management.maxAgeIdleMillis() < 1_000L
+                || management.maxAgeAccumulateMillis() < 1_000L
+                || management.maxAgeMarkupMillis() < 1_000L
+                || management.maxAgeDistributeMillis() < 1_000L
+                || management.maxAgeWashMillis() < 1_000L
+                || !within(management.markupCancelBuyBelowRatio(), 0.5, 1.5)
+                || !within(management.markupCancelSellAboveRatio(), 0.5, 2.0)
+                || !within(management.distributeCancelSellAboveRatio(), 0.5, 2.0)
+                || !within(management.washCancelBuyBelowRatio(), 0.5, 1.5)
+                || !within(management.washCancelSellAboveRatio(), 0.5, 2.0)) {
+            throw new IllegalArgumentException("invalid Career Main Force order management");
+        }
+        var risk = parameters.riskModel();
+        if (!within(risk.exposureWeight(), 0.0, 1.0)
+                || !within(risk.unrealizedWeight(), 0.0, 1.0)
+                || !within(risk.drawdownWeight(), 0.0, 1.0)
+                || !within(risk.volatilityWeight(), 0.0, 1.0)
+                || !within(risk.trendWeight(), 0.0, 1.0)
+                || !within(risk.unrealizedLossFull(), 0.01, 1.0)
+                || !within(risk.drawdownFull(), 0.01, 1.0)
+                || !within(risk.volatilityFull(), 0.005, 1.0)
+                || !within(risk.trendDownFull(), 0.005, 1.0)
+                || !within(risk.profitReliefMax(), 0.0, 1.0)
+                || !within(risk.profitReliefSlope(), 0.0, 2.0)) {
+            throw new IllegalArgumentException("invalid Career Main Force risk model");
+        }
+        var pricing = parameters.limitPricing();
+        if (!within(pricing.smaWeight(), 0.0, 1.0)
+                || !within(pricing.rsiWeight(), 0.0, 1.0)
+                || !within(pricing.volatilityWeight(), 0.0, 1.0)
+                || !within(pricing.maxOffsetRatio(), 0.0, 0.5)) {
+            throw new IllegalArgumentException("invalid Career Main Force limit pricing");
+        }
+    }
+
+    private static boolean within(double value, double minimum, double maximum) {
+        return Double.isFinite(value) && value >= minimum && value <= maximum;
+    }
+
+    final void restoreCareerOrderAgeState(Map<String, Long> orderAgesById,
+            long restoreClockMillis) {
+        if (model != null) model.assertRestoreMutationAllowed();
+        orderAges.restoreAgesAt(restoreClockMillis,
+                orderAgesById == null ? Map.of() : orderAgesById);
+    }
+
     public int getReplaceIntervalTicks() { return replaceIntervalTicks; }
-    public void setReplaceIntervalTicks(int v) { replaceIntervalTicks = Math.max(1, Math.min(200, v)); }
+    public void setReplaceIntervalTicks(int v) {
+        assertCareerDecisionMutationAdmitted();
+        replaceIntervalTicks = Math.max(1, Math.min(200, v));
+    }
     public int getTotalCanceledOrders() { return totalCanceledOrders; }
     public int getTickCanceledOrders() { return tickCanceledOrders; }
+
+    /** Read-only logical continuation state for snapshot capture. */
+    public int getPhaseTicksForSnapshot() { return Math.max(0, phaseTicks); }
+
+    /** Read-only logical action cooldown for snapshot capture. */
+    public int getCooldownTicksForSnapshot() { return Math.max(0, cooldownTicks); }
+
+    /** Read-only manual-control flag for detached actor runtime capture. */
+    public boolean isManualLockForSnapshot() { return manualLock; }
+
+    /** Relative order-age state; absolute Clock timestamps never leave the owner. */
+    public Map<String, Long> captureOrderAgesForSnapshot(long captureClockMillis) {
+        return orderAges.captureAgesAt(captureClockMillis);
+    }
+
+    final boolean usesCareerOrderAgeClock(StockMarketModel expectedModel,
+            Clock expectedClock) {
+        return model == expectedModel && clock == expectedClock;
+    }
+
+    final CareerMainForceDecisionOwnerSnapshot.DecisionState
+            captureCareerDecisionStateForOwner(
+                    StockMarketModel.CareerMainForceDecisionCapturePermit permit) {
+        java.util.Objects.requireNonNull(permit, "permit").consumeFor(this);
+        return careerDecisionStateForOwner();
+    }
+
+    final boolean matchesCareerDecisionStateForOwner(
+            CareerMainForceDecisionOwnerSnapshot.DecisionState expected) {
+        return expected != null && careerDecisionStateForOwner().equals(expected);
+    }
+
+    private CareerMainForceDecisionOwnerSnapshot.DecisionState careerDecisionStateForOwner() {
+        return new CareerMainForceDecisionOwnerSnapshot.DecisionState(
+                phase.name(), phaseTicks, cooldownTicks, manualLock, manualPhase.name(),
+                targetPrice, averageCostPrice, peakTotalAssets, orderManagementCounter,
+                nextMarketEventTick,
+                new CareerMainForceDecisionOwnerSnapshot.DecisionParameters(
+                        new CareerMainForceDecisionOwnerSnapshot.PhaseTiming(
+                                accumulateMinTicks, accumulateMaxTicks,
+                                markupMinTicks, markupMaxTicks,
+                                distributeMinTicks, distributeMaxTicks,
+                                washMinTicks, washMaxTicks),
+                        new CareerMainForceDecisionOwnerSnapshot.OrderManagement(
+                                replaceIntervalTicks, orderManagementIntervalTicks,
+                                maxDeviationIdle, maxDeviationAccumulate,
+                                maxDeviationMarkup, maxDeviationDistribute,
+                                maxDeviationWash, maxAgeIdleMs, maxAgeAccumulateMs,
+                                maxAgeMarkupMs, maxAgeDistributeMs, maxAgeWashMs,
+                                markupCancelBuyBelowRatio, markupCancelSellAboveRatio,
+                                distributeCancelSellAboveRatio, washCancelBuyBelowRatio,
+                                washCancelSellAboveRatio),
+                        new CareerMainForceDecisionOwnerSnapshot.RiskModel(
+                                riskExposureWeight, riskUnrealizedWeight,
+                                riskDrawdownWeight, riskVolatilityWeight, riskTrendWeight,
+                                riskUnrealizedLossFull, riskDrawdownFull,
+                                riskVolatilityFull, riskTrendDownFull,
+                                riskProfitReliefMax, riskProfitReliefSlope),
+                        new CareerMainForceDecisionOwnerSnapshot.LimitPricing(
+                                smaWeight, rsiWeight, volatilityWeight, maxOffsetRatio)));
+    }
+
+    final Map<String, Long> captureCareerOrderAgeMapFromRoot(
+            StockMainAction.persistence.session.GameSessionRuntime
+                    .CareerActorOrderAgeOwnerCapturePermit rootPermit,
+            CareerActorOrderAgeOwnerSnapshot.CaptureIdentity identity) {
+        if (model == null) {
+            throw new IllegalStateException("Main Force Career order-age owner is unavailable");
+        }
+        return model.captureCareerActorOrderAgeMapFromActor(
+                rootPermit, identity, this, orderAges);
+    }
+
+    public int getOrderManagementCounterForSnapshot() {
+        return Math.max(0, orderManagementCounter);
+    }
+
+    public int getNextMarketEventTickForSnapshot() {
+        return Math.max(-1, nextMarketEventTick);
+    }
+
+    public double getPeakTotalAssetsForSnapshot() {
+        return Double.isFinite(peakTotalAssets) && peakTotalAssets > 0.0
+                ? peakTotalAssets : 0.0;
+    }
+
+    public double getTargetPriceForSnapshot() {
+        return Double.isFinite(targetPrice) && targetPrice > 0.0 ? targetPrice : 0.0;
+    }
 
     // 手動干預
     private boolean manualLock = false;
@@ -207,6 +580,7 @@ public class MainForceStrategyWithOrderBook implements Trader {
 
         /** 將快照參數（含邊界驗證）套用回策略實例 */
         public void applyTo(MainForceStrategyWithOrderBook dst) {
+            dst.assertCareerDecisionMutationAdmitted();
             dst.accumulateMinTicks = Math.max(1, accumulateMinTicks);
             dst.accumulateMaxTicks = Math.max(dst.accumulateMinTicks, accumulateMaxTicks);
             dst.markupMinTicks = Math.max(1, markupMinTicks);
@@ -265,6 +639,7 @@ public class MainForceStrategyWithOrderBook implements Trader {
     }
 
     public void setManualPhase(String phaseName, boolean lock) {
+        assertCareerDecisionMutationAdmitted();
         try {
             Phase p;
             // 支援兩種命名格式：全大寫（UI使用）和首字母大寫（保持相容性）
@@ -308,7 +683,7 @@ public class MainForceStrategyWithOrderBook implements Trader {
             if (lock) {
                 this.phase = p;
                 this.phaseTicks = 0;
-                LogicAudit.info("MAIN_FORCE_PHASE", "manual lock -> " + p.name());
+                auditInfo("MAIN_FORCE_PHASE", "manual lock -> " + p.name());
                 logger.info(String.format("[主力手動控制] 階段已鎖定為：%s (來源：%s)", p.name(), phaseName), "MAIN_FORCE_PHASE");
             } else {
                 logger.info(String.format("[主力手動控制] 設定手動階段為：%s (未鎖定，來源：%s)", p.name(), phaseName), "MAIN_FORCE_PHASE");
@@ -327,7 +702,7 @@ public class MainForceStrategyWithOrderBook implements Trader {
      * @param initialCash 初始現金
      */
     public MainForceStrategyWithOrderBook(OrderBook orderBook, Stock stock, StockMarketModel model, double initialCash) {
-        this(orderBook, stock, model, initialCash, new Random(), Clock.systemUTC());
+        this(orderBook, stock, model, initialCash, new DeterministicRandom(), Clock.systemUTC());
     }
 
     public MainForceStrategyWithOrderBook(OrderBook orderBook, Stock stock,
@@ -376,11 +751,13 @@ public class MainForceStrategyWithOrderBook implements Trader {
      */
     @Override
     public void updateAfterTransaction(String type, int volume, double price) {
+        assertCareerTradeMutationAdmitted();
         double transactionAmount = price * volume;
         if ("buy".equals(type)) {
             // 更新平均成本價
-            double totalInvestment = averageCostPrice * (getAccumulatedStocks() - volume) + transactionAmount;
-            averageCostPrice = totalInvestment / getAccumulatedStocks();
+            int totalStocks = account.getTotalStocks();
+            double totalInvestment = averageCostPrice * (totalStocks - volume) + transactionAmount;
+            averageCostPrice = totalInvestment / totalStocks;
             // 更新目標價
             calculateTargetPrice();
             logger.info(String.format("【限價買入後更新】主力買入 %d 股，成交價 %.2f，更新後平均成本價 %.2f",
@@ -388,11 +765,11 @@ public class MainForceStrategyWithOrderBook implements Trader {
         } else if ("sell".equals(type)) {
             // 限價單賣出：增加現金
             // 若持股為零，重置平均成本價
-            if (getAccumulatedStocks() == 0) {
+            if (account.getTotalStocks() == 0) {
                 averageCostPrice = 0.0;
             }
             logger.info(String.format("【限價賣出後更新】主力賣出 %d 股，成交價 %.2f，更新後持股 %d 股",
-                    volume, price, getAccumulatedStocks()), "TRANSACTION_UPDATE");
+                    volume, price, account.getTotalStocks()), "TRANSACTION_UPDATE");
         }
 
         // 更新界面上的標籤
@@ -416,14 +793,16 @@ public class MainForceStrategyWithOrderBook implements Trader {
      * @param price 交易價格（每股價格）
      */
     public void updateAverageCostPrice(String type, int volume, double price) {
+        assertCareerTradeMutationAdmitted();
         double transactionAmount = price * volume;
 
         if ("buy".equals(type)) {
             // 扣款並加股
 
             // 更新平均成本
-            double totalInvestment = averageCostPrice * (getAccumulatedStocks() - volume) + transactionAmount;
-            averageCostPrice = totalInvestment / getAccumulatedStocks();
+            int totalStocks = account.getTotalStocks();
+            double totalInvestment = averageCostPrice * (totalStocks - volume) + transactionAmount;
+            averageCostPrice = totalInvestment / totalStocks;
 
             calculateTargetPrice();
             logger.info(String.format("【市價買入後更新】主力買入 %d 股，成交價 %.2f，更新後平均成本價 %.2f",
@@ -432,17 +811,55 @@ public class MainForceStrategyWithOrderBook implements Trader {
         } else if ("sell".equals(type)) {
             // 扣股並加款
 
-            if (getAccumulatedStocks() == 0) {
+            if (account.getTotalStocks() == 0) {
                 averageCostPrice = 0.0;
             }
             logger.info(String.format("【市價賣出後更新】主力賣出 %d 股，成交價 %.2f，更新後持股 %d 股",
-                    volume, price, getAccumulatedStocks()), "TRANSACTION_UPDATE");
+                    volume, price, account.getTotalStocks()), "TRANSACTION_UPDATE");
         }
 
         if (model != null) {
             model.updateLabels();
         } else {
             logger.warn("無法更新界面標籤，model 為 null", "TRANSACTION_UPDATE");
+        }
+    }
+
+    /** Applies one committed fill using its settlement-time position transition. */
+    public void onCommittedFillWithPositionReceipt(String type, int volume, double price,
+            long positionBefore, long positionAfter, boolean marketOrder,
+            boolean sameAccount) {
+        assertCareerTradeMutationAdmitted();
+        if (sameAccount) {
+            if ("buy".equals(type)) calculateTargetPrice();
+            logger.info(String.format("【主力同帳戶%s成交】%d 股，平均成本不變",
+                    "buy".equals(type) ? "買入" : "賣出", volume), "TRANSACTION_UPDATE");
+            if (model != null) {
+                model.updateLabels();
+            } else {
+                logger.warn("無法更新界面上的標籤，model 為 null", "TRANSACTION_UPDATE");
+            }
+            return;
+        }
+        if ("buy".equals(type)) {
+            if (positionAfter > 0) {
+                averageCostPrice = (averageCostPrice * positionBefore + price * volume)
+                        / positionAfter;
+            }
+            calculateTargetPrice();
+            logger.info(String.format("【%s買入後更新】主力買入 %d 股，成交價 %.2f，更新後平均成本價 %.2f",
+                    marketOrder ? "市價" : "限價", volume, price, averageCostPrice),
+                    "TRANSACTION_UPDATE");
+        } else if ("sell".equals(type)) {
+            if (positionAfter == 0) averageCostPrice = 0.0;
+            logger.info(String.format("【%s賣出後更新】主力賣出 %d 股，成交價 %.2f，更新後持股 %d 股",
+                    marketOrder ? "市價" : "限價", volume, price, positionAfter),
+                    "TRANSACTION_UPDATE");
+        }
+        if (model != null) {
+            model.updateLabels();
+        } else {
+            logger.warn("無法更新界面上的標籤，model 為 null", "TRANSACTION_UPDATE");
         }
     }
 
@@ -478,6 +895,7 @@ public class MainForceStrategyWithOrderBook implements Trader {
     }
 
     public void makeDecision() {
+        assertCareerDecisionMutationAdmitted();
         // 定期執行訂單管理
         orderManagementCounter++;
         if (orderManagementCounter >= Math.max(1, orderManagementIntervalTicks)) {
@@ -489,9 +907,9 @@ public class MainForceStrategyWithOrderBook implements Trader {
         try {
             double currentPrice = stock.getPrice();
             double availableFunds = account.getAvailableFunds();
-            double sma = model.getMarketAnalyzer().calculateSMA();
-            double rsi = model.getMarketAnalyzer().getRSI();
-            double volatility = model.getMarketAnalyzer().calculateVolatility();
+            double sma = model.calculateMarketSmaForActor();
+            double rsi = model.getMarketRsiForActor();
+            double volatility = model.calculateMarketVolatilityForActor();
             double riskFactor = getRiskFactor(); // 計算主力的風險係數
 
             logger.info(String.format(
@@ -502,9 +920,10 @@ public class MainForceStrategyWithOrderBook implements Trader {
             // 嘗試獲取價格趨勢
             double recentTrend = 0.0;
             try {
-                recentTrend = model.getMarketAnalyzer().getRecentPriceTrend();
+                recentTrend = model.getRecentMarketPriceTrendForActor();
                 logger.debug(String.format("最近價格趨勢: %.4f", recentTrend), "MAIN_FORCE_TREND");
             } catch (Exception e) {
+                if (model != null) model.markCareerNpcDecisionCaptureInDoubt();
                 logger.warn("無法獲取價格趨勢：" + e.getMessage(), "MAIN_FORCE_TREND");
             }
 
@@ -540,11 +959,11 @@ public class MainForceStrategyWithOrderBook implements Trader {
             case 待機:
                         if (priceDifferenceRatio < -0.03 && riskFactor < 0.7) {
                             phase = Phase.吸籌; phaseTicks = 0;
-                            LogicAudit.info("MAIN_FORCE_PHASE", "待機 -> 吸籌");
+                            auditInfo("MAIN_FORCE_PHASE", "待機 -> 吸籌");
                             decisionLog.append("【切換階段】待機 -> 吸籌\n");
                         } else if (priceDifferenceRatio > 0.04 && getAccumulatedStocks() > 0) {
                             phase = Phase.出貨; phaseTicks = 0;
-                            LogicAudit.info("MAIN_FORCE_PHASE", "待機 -> 出貨");
+                            auditInfo("MAIN_FORCE_PHASE", "待機 -> 出貨");
                             decisionLog.append("【切換階段】待機 -> 出貨\n");
                         }
                         break;
@@ -552,33 +971,33 @@ public class MainForceStrategyWithOrderBook implements Trader {
                         if (phaseTicks >= getMinTicksForPhase(Phase.吸籌)
                                 && getAccumulatedStocks() > 500 && (recentTrend > 0.02 || sig.outPct >= model.getEventEffectiveThresholdOr(65) || sig.tickImbalance > 0.25)) {
                             phase = Phase.拉抬; phaseTicks = 0;
-                            LogicAudit.info("MAIN_FORCE_PHASE", "吸籌 -> 拉抬");
+                            auditInfo("MAIN_FORCE_PHASE", "吸籌 -> 拉抬");
                             decisionLog.append("【切換階段】吸籌 -> 拉抬\n");
                         } else if (phaseTicks > getMaxTicksForPhase(Phase.吸籌)) {
                             phase = Phase.待機; phaseTicks = 0;
-                            LogicAudit.info("MAIN_FORCE_PHASE", "吸籌 -> 待機(timeout)");
+                            auditInfo("MAIN_FORCE_PHASE", "吸籌 -> 待機(timeout)");
                         }
                         break;
                     case 拉抬:
                         if (phaseTicks >= getMinTicksForPhase(Phase.拉抬)
                                 && currentPrice > calculateTargetPrice() * 0.95) {
                             phase = Phase.出貨; phaseTicks = 0;
-                            LogicAudit.info("MAIN_FORCE_PHASE", "拉抬 -> 出貨");
+                            auditInfo("MAIN_FORCE_PHASE", "拉抬 -> 出貨");
                             decisionLog.append("【切換階段】拉抬 -> 出貨\n");
                         } else if (phaseTicks > getMaxTicksForPhase(Phase.拉抬)) {
                             phase = Phase.待機; phaseTicks = 0;
-                            LogicAudit.info("MAIN_FORCE_PHASE", "拉抬 -> 待機(timeout)");
+                            auditInfo("MAIN_FORCE_PHASE", "拉抬 -> 待機(timeout)");
                         }
                         break;
                     case 出貨:
                         if (phaseTicks >= getMinTicksForPhase(Phase.出貨)
                                 && getAccumulatedStocks() < 200) {
                             phase = Phase.待機; phaseTicks = 0;
-                            LogicAudit.info("MAIN_FORCE_PHASE", "出貨 -> 待機");
+                            auditInfo("MAIN_FORCE_PHASE", "出貨 -> 待機");
                             decisionLog.append("【切換階段】出貨 -> 待機\n");
                         } else if ((recentTrend < -0.03 || sig.inPct >= model.getEventEffectiveThresholdOr(65) || sig.tickImbalance < -0.25) && phaseTicks >= 10) {
                             phase = Phase.洗盤; phaseTicks = 0;
-                            LogicAudit.info("MAIN_FORCE_PHASE", "出貨 -> 洗盤");
+                            auditInfo("MAIN_FORCE_PHASE", "出貨 -> 洗盤");
                             decisionLog.append("【切換階段】出貨 -> 洗盤\n");
                         }
                         break;
@@ -586,7 +1005,7 @@ public class MainForceStrategyWithOrderBook implements Trader {
                         if (phaseTicks >= getMinTicksForPhase(Phase.洗盤)
                                 && (phaseTicks > getMaxTicksForPhase(Phase.洗盤) || priceDifferenceRatio < -0.02)) {
                             phase = Phase.吸籌; phaseTicks = 0;
-                            LogicAudit.info("MAIN_FORCE_PHASE", "洗盤 -> 吸籌");
+                            auditInfo("MAIN_FORCE_PHASE", "洗盤 -> 吸籌");
                             decisionLog.append("【切換階段】洗盤 -> 吸籌\n");
                         }
                         break;
@@ -612,7 +1031,7 @@ public class MainForceStrategyWithOrderBook implements Trader {
                                 if (submitTrackedLimitOrder(OrderSide.BUY, orderVolume, px,
                                         "main force ladder buy")) {
                                     placed += orderVolume;
-                                    LogicAudit.info("MAIN_FORCE_ORDER", String.format(
+                                    auditInfo("MAIN_FORCE_ORDER", String.format(
                                             "ACCUM buy %d @ %.4f", orderVolume, px));
                                 }
                             }
@@ -633,7 +1052,7 @@ public class MainForceStrategyWithOrderBook implements Trader {
                                                 maxCancel--;
                                                 tickCanceledOrders++;
                                                 totalCanceledOrders++;
-                                                LogicAudit.info("MAIN_FORCE_CANCEL", String.format("buy id=%s px=%.4f", bo.getId(), bo.getPrice()));
+                                                auditInfo("MAIN_FORCE_CANCEL", String.format("buy id=%s px=%.4f", bo.getId(), bo.getPrice()));
                                             }
                                         }
                                     }
@@ -656,8 +1075,8 @@ public class MainForceStrategyWithOrderBook implements Trader {
                             // 指標倉位縮放：MACD 直方 >0 放大、<0 縮小；K>80 減倉，K<20 放大
                             double techScale = 1.0;
                             try {
-                                double macdHist = model.getLastMacdHist();
-                                double kVal = model.getLastK();
+                                double macdHist = model.readLastMacdHistForActor();
+                                double kVal = model.readLastKForActor();
                                 if (!Double.isNaN(macdHist)) techScale *= (1.0 + Math.max(-0.2, Math.min(0.2, macdHist * 0.5)));
                                 if (!Double.isNaN(kVal)) { if (kVal > 80) techScale *= 0.85; else if (kVal < 20) techScale *= 1.15; }
         } catch (Exception ignore) { logOptionalFailure(ignore); }
@@ -676,7 +1095,7 @@ public class MainForceStrategyWithOrderBook implements Trader {
                                             boolean ok = orderBook.cancelOrder(so.getId());
                                             if (ok) {
                                                 decisionLog.append(String.format("【MARKUP】撤銷賣單ID=%s 價格=%.2f 量=%d\n", so.getId(), so.getPrice(), so.getVolume()));
-                                                LogicAudit.info("MAIN_FORCE_CANCEL", String.format("sell id=%s px=%.4f", so.getId(), so.getPrice()));
+                                                auditInfo("MAIN_FORCE_CANCEL", String.format("sell id=%s px=%.4f", so.getId(), so.getPrice()));
                                             }
                                         }
                                     }
@@ -702,7 +1121,7 @@ public class MainForceStrategyWithOrderBook implements Trader {
                                     if (submitTrackedLimitOrder(OrderSide.SELL, size, px,
                                             "main force ladder sell")) {
                                         placed += size;
-                                        LogicAudit.info("MAIN_FORCE_ORDER", String.format(
+                                        auditInfo("MAIN_FORCE_ORDER", String.format(
                                                 "DIST sell %d @ %.4f", size, px));
                                     }
                                 }
@@ -723,7 +1142,7 @@ public class MainForceStrategyWithOrderBook implements Trader {
                                                     maxCancel--;
                                                     tickCanceledOrders++;
                                                     totalCanceledOrders++;
-                                                    LogicAudit.info("MAIN_FORCE_CANCEL", String.format("sell id=%s px=%.4f", so.getId(), so.getPrice()));
+                                                    auditInfo("MAIN_FORCE_CANCEL", String.format("sell id=%s px=%.4f", so.getId(), so.getPrice()));
                                                 }
                                             }
                                         }
@@ -873,6 +1292,8 @@ public class MainForceStrategyWithOrderBook implements Trader {
                 logger.warn("無法計算 SMA，主力暫停操作", "MAIN_FORCE_DECISION");
             }
         } catch (Exception e) {
+            if (model != null) model.markCareerNpcDecisionCaptureInDoubt();
+            rethrowCareerPublicationFailureIfFrozen();
             logger.error("主力決策執行異常：" + e.getMessage(), "MAIN_FORCE_DECISION");
             logger.error("異常堆棧追蹤：" + Arrays.toString(e.getStackTrace()), "MAIN_FORCE_DECISION");
         }
@@ -882,12 +1303,13 @@ public class MainForceStrategyWithOrderBook implements Trader {
      * 吸籌操作：使用限價買單吸籌
      */
     public int 吸籌操作(int volume) {
+        assertCareerDecisionMutationAdmitted();
         try {
             double limitPrice = computeBuyLimitPrice(
                     stock.getPrice(),
-                    model.getMarketAnalyzer().getSMA(),
-                    model.getMarketAnalyzer().getRSI(),
-                    model.getMarketAnalyzer().getVolatility()
+                    model.getMarketSmaForActor(),
+                    model.getMarketRsiForActor(),
+                    model.getCachedMarketVolatilityForActor()
             );
 
             logger.debug(String.format(
@@ -927,6 +1349,7 @@ public class MainForceStrategyWithOrderBook implements Trader {
 
             return volume;
         } catch (Exception e) {
+            rethrowCareerPublicationFailureIfFrozen();
             logger.error(String.format(
                     "吸籌操作異常：買入量=%d, 錯誤=%s",
                     volume, e.getMessage()
@@ -939,12 +1362,13 @@ public class MainForceStrategyWithOrderBook implements Trader {
      * 賣出操作：使用限價賣單
      */
     public int 賣出操作(int volume) {
+        assertCareerDecisionMutationAdmitted();
         try {
             double limitPrice = computeSellLimitPrice(
                     stock.getPrice(),
-                    model.getMarketAnalyzer().getSMA(),
-                    model.getMarketAnalyzer().getRSI(),
-                    model.getMarketAnalyzer().getVolatility()
+                    model.getMarketSmaForActor(),
+                    model.getMarketRsiForActor(),
+                    model.getCachedMarketVolatilityForActor()
             );
 
             logger.debug(String.format(
@@ -984,6 +1408,7 @@ public class MainForceStrategyWithOrderBook implements Trader {
 
             return volume;
         } catch (Exception e) {
+            rethrowCareerPublicationFailureIfFrozen();
             logger.error(String.format(
                     "賣出操作異常：賣出量=%d, 錯誤=%s",
                     volume, e.getMessage()
@@ -996,6 +1421,7 @@ public class MainForceStrategyWithOrderBook implements Trader {
      * 洗盤操作：大量賣出壓低股價
      */
     public int 洗盤操作(int volume) {
+        assertCareerDecisionMutationAdmitted();
         try {
             double price = stock.getPrice();
 
@@ -1042,6 +1468,7 @@ public class MainForceStrategyWithOrderBook implements Trader {
                 return volume;
             }
         } catch (Exception e) {
+            rethrowCareerPublicationFailureIfFrozen();
             logger.error(String.format(
                     "洗盤操作異常：洗盤量=%d, 錯誤=%s",
                     volume, e.getMessage()
@@ -1054,6 +1481,7 @@ public class MainForceStrategyWithOrderBook implements Trader {
      * 拉抬操作：主力市價買入
      */
     public int 拉抬操作(int volume) {
+        assertCareerDecisionMutationAdmitted();
         try {
             double price = stock.getPrice();
 
@@ -1075,8 +1503,8 @@ public class MainForceStrategyWithOrderBook implements Trader {
             boolean usedMarket = false;
             int executedVolume = volume;
             try {
-                double tps = model != null ? model.getRecentTPS(40) : 0.0;
-                double imb = model != null ? model.getRecentTickImbalance(40) : 0.0;
+                double tps = model != null ? model.readRecentTPSForActor(40) : 0.0;
+                double imb = model != null ? model.readRecentTickImbalanceForActor(40) : 0.0;
                 boolean strongFlow = (tps >= 2.5) && (imb > 0.20);
                 if (strongFlow) {
                     var result = executeIntent(orderBook, OrderIntent.market(OrderSide.BUY,
@@ -1090,6 +1518,7 @@ public class MainForceStrategyWithOrderBook implements Trader {
                             "main force limit buy") ? volume : 0;
                 }
             } catch (Exception ex) {
+                rethrowCareerPublicationFailureIfFrozen();
                 var result = executeIntent(orderBook, OrderIntent.market(OrderSide.BUY,
                         volume, "main force market buy"));
                 executedVolume = result.execution() != null ? result.execution().filledVolume() : 0;
@@ -1116,17 +1545,28 @@ public class MainForceStrategyWithOrderBook implements Trader {
                 WallInfo wall = computeOrderBookWalls();
                 int effTh = model != null ? model.getEventEffectiveThresholdOr(65) : 65;
                 double posScale = model != null ? model.getEventPositionScale() : 1.0;
-                double macdHist = model != null ? model.getLastMacdHist() : Double.NaN;
-                double kVal = model != null ? model.getLastK() : Double.NaN;
+                double macdHist = model != null ? model.readLastMacdHistForActor() : Double.NaN;
+                double kVal = model != null ? model.readLastKForActor() : Double.NaN;
                 long delta = (long)Math.max(0, sig.outPct) - (long)Math.max(0, sig.inPct);
-                StockMainAction.util.logging.DecisionFactorLogger.log(
-                        "MainForce", getPhaseName(), "LIFT", usedMarket?"MARKET":"LIMIT",
-                        volume, price, sig.inPct, sig.outPct, delta, sig.tps, sig.vps, sig.tickImbalance,
-                        effTh, posScale, macdHist, kVal, wall.buyWall, wall.sellWall);
-        } catch (Exception ignore) { logOptionalFailure(ignore); }
+                if (model == null) {
+                    StockMainAction.util.logging.DecisionFactorLogger.log(
+                            "MainForce", getPhaseName(), "LIFT", usedMarket?"MARKET":"LIMIT",
+                            volume, price, sig.inPct, sig.outPct, delta, sig.tps, sig.vps, sig.tickImbalance,
+                            effTh, posScale, macdHist, kVal, wall.buyWall, wall.sellWall);
+                } else {
+                    model.recordMainForceDecisionFactors(this,
+                            "MainForce", getPhaseName(), "LIFT", usedMarket?"MARKET":"LIMIT",
+                            volume, price, sig.inPct, sig.outPct, delta, sig.tps, sig.vps, sig.tickImbalance,
+                            effTh, posScale, macdHist, kVal, wall.buyWall, wall.sellWall);
+                }
+        } catch (Exception ignore) {
+            rethrowCareerPublicationFailureIfFrozen();
+            logOptionalFailure(ignore);
+        }
 
             return executedVolume;
         } catch (Exception e) {
+            rethrowCareerPublicationFailureIfFrozen();
             logger.error(String.format(
                     "拉抬操作異常：拉抬量=%d, 錯誤=%s",
                     volume, e.getMessage()
@@ -1139,6 +1579,7 @@ public class MainForceStrategyWithOrderBook implements Trader {
      * 市價賣出操作
      */
     public int 市價賣出操作(int volume) {
+        assertCareerDecisionMutationAdmitted();
         try {
             logger.debug(String.format(
                     "市價賣出操作初始化：賣出量=%d, 當前持股=%d",
@@ -1158,8 +1599,8 @@ public class MainForceStrategyWithOrderBook implements Trader {
             boolean usedMarket = false;
             int executedVolume = volume;
             try {
-                double tps = model != null ? model.getRecentTPS(40) : 0.0;
-                double imb = model != null ? model.getRecentTickImbalance(40) : 0.0;
+                double tps = model != null ? model.readRecentTPSForActor(40) : 0.0;
+                double imb = model != null ? model.readRecentTickImbalanceForActor(40) : 0.0;
                 boolean strongFlow = (tps >= 2.5) && (imb < -0.20);
                 if (strongFlow) {
                     var result = executeIntent(orderBook, OrderIntent.market(OrderSide.SELL,
@@ -1173,6 +1614,7 @@ public class MainForceStrategyWithOrderBook implements Trader {
                             "main force limit sell") ? volume : 0;
                 }
             } catch (Exception ex) {
+                rethrowCareerPublicationFailureIfFrozen();
                 var result = executeIntent(orderBook, OrderIntent.market(OrderSide.SELL,
                         volume, "main force market sell"));
                 executedVolume = result.execution() != null ? result.execution().filledVolume() : 0;
@@ -1199,17 +1641,28 @@ public class MainForceStrategyWithOrderBook implements Trader {
                 WallInfo wall = computeOrderBookWalls();
                 int effTh = model != null ? model.getEventEffectiveThresholdOr(65) : 65;
                 double posScale = model != null ? model.getEventPositionScale() : 1.0;
-                double macdHist = model != null ? model.getLastMacdHist() : Double.NaN;
-                double kVal = model != null ? model.getLastK() : Double.NaN;
+                double macdHist = model != null ? model.readLastMacdHistForActor() : Double.NaN;
+                double kVal = model != null ? model.readLastKForActor() : Double.NaN;
                 long delta = (long)Math.max(0, sig.outPct) - (long)Math.max(0, sig.inPct);
-                StockMainAction.util.logging.DecisionFactorLogger.log(
-                        "MainForce", getPhaseName(), "SELL", usedMarket?"MARKET":"LIMIT",
-                        volume, stock.getPrice(), sig.inPct, sig.outPct, delta, sig.tps, sig.vps, sig.tickImbalance,
-                        effTh, posScale, macdHist, kVal, wall.buyWall, wall.sellWall);
-        } catch (Exception ignore) { logOptionalFailure(ignore); }
+                if (model == null) {
+                    StockMainAction.util.logging.DecisionFactorLogger.log(
+                            "MainForce", getPhaseName(), "SELL", usedMarket?"MARKET":"LIMIT",
+                            volume, stock.getPrice(), sig.inPct, sig.outPct, delta, sig.tps, sig.vps, sig.tickImbalance,
+                            effTh, posScale, macdHist, kVal, wall.buyWall, wall.sellWall);
+                } else {
+                    model.recordMainForceDecisionFactors(this,
+                            "MainForce", getPhaseName(), "SELL", usedMarket?"MARKET":"LIMIT",
+                            volume, stock.getPrice(), sig.inPct, sig.outPct, delta, sig.tps, sig.vps, sig.tickImbalance,
+                            effTh, posScale, macdHist, kVal, wall.buyWall, wall.sellWall);
+                }
+        } catch (Exception ignore) {
+            rethrowCareerPublicationFailureIfFrozen();
+            logOptionalFailure(ignore);
+        }
 
             return executedVolume;
         } catch (Exception e) {
+            rethrowCareerPublicationFailureIfFrozen();
             logger.error(String.format(
                     "市價賣出異常：賣出量=%d, 錯誤=%s",
                     volume, e.getMessage()
@@ -1222,6 +1675,7 @@ public class MainForceStrategyWithOrderBook implements Trader {
      * 精確控制買入操作：使用FOK買單
      */
     public int 精確控制買入操作(int volume, double price) {
+        assertCareerDecisionMutationAdmitted();
         try {
             logger.debug(String.format(
                     "精確控制買入操作初始化：買入量=%d, 限價=%.2f, 可用資金=%.2f",
@@ -1255,6 +1709,7 @@ public class MainForceStrategyWithOrderBook implements Trader {
                 return 0;
             }
         } catch (Exception e) {
+            rethrowCareerPublicationFailureIfFrozen();
             logger.error(String.format(
                     "精確控制買入異常：買入量=%d, 錯誤=%s",
                     volume, e.getMessage()
@@ -1267,6 +1722,7 @@ public class MainForceStrategyWithOrderBook implements Trader {
      * 精確控制賣出操作：使用FOK賣單
      */
     public int 精確控制賣出操作(int volume, double price) {
+        assertCareerDecisionMutationAdmitted();
         try {
             logger.debug(String.format(
                     "精確控制賣出操作初始化：賣出量=%d, 限價=%.2f, 當前持股=%d",
@@ -1300,6 +1756,7 @@ public class MainForceStrategyWithOrderBook implements Trader {
                 return 0;
             }
         } catch (Exception e) {
+            rethrowCareerPublicationFailureIfFrozen();
             logger.error(String.format(
                     "精確控制賣出異常：賣出量=%d, 錯誤=%s",
                     volume, e.getMessage()
@@ -1351,9 +1808,10 @@ public class MainForceStrategyWithOrderBook implements Trader {
      * @return 目標價
      */
     public double calculateTargetPrice() {
+        assertCareerTradeMutationAdmitted();
         double currentPrice = stock == null ? 0.0 : stock.getPrice();
         double absoluteVolatility = model == null
-                ? 0.0 : model.getMarketAnalyzer().calculateVolatility();
+                ? 0.0 : model.calculateMarketVolatilityForActor();
         double relativeVolatility = currentPrice > 0.0 && Double.isFinite(absoluteVolatility)
                 ? Math.max(0.0, absoluteVolatility / currentPrice) : 0.0;
         targetPrice = averageCostPrice
@@ -1376,6 +1834,7 @@ public class MainForceStrategyWithOrderBook implements Trader {
             ), "MOMENTUM_VOLUME");
             return volume;
         } catch (Exception e) {
+            if (model != null) model.markCareerNpcDecisionCaptureInDoubt();
             logger.warn("計算動量交易量時發生異常：" + e.getMessage(), "MOMENTUM_VOLUME");
             return 100; // 默认值
         }
@@ -1388,6 +1847,7 @@ public class MainForceStrategyWithOrderBook implements Trader {
      * @return 建議賣出量
      */
     public int calculateRevertSellVolume(double priceDifferenceRatio) {
+        assertCareerDecisionMutationAdmitted();
         int volume = (int) (getAccumulatedStocks() * priceDifferenceRatio * (0.5 + random.nextDouble() * 0.5));
         volume = Math.min(volume, getAccumulatedStocks());
         logger.debug(String.format("【計算均值回歸賣出量】建議賣出 %d 股 (價格差異比例 %.2f)", volume, priceDifferenceRatio), "MAIN_FORCE_CALC");
@@ -1401,6 +1861,7 @@ public class MainForceStrategyWithOrderBook implements Trader {
      * @return 建議買入量
      */
     public int calculateRevertBuyVolume(double priceDifferenceRatio) {
+        assertCareerDecisionMutationAdmitted();
         double funds = account.getAvailableFunds();
         double currentPrice = stock.getPrice();
         int maxAffordable = (int) (funds / currentPrice);
@@ -1417,6 +1878,7 @@ public class MainForceStrategyWithOrderBook implements Trader {
      * urn 買入量
      */
     public int calculateValueBuyVolume() {
+        assertCareerDecisionMutationAdmitted();
         double funds = account.getAvailableFunds();
         double currentPrice = stock.getPrice();
         int volume = (int) (funds / currentPrice * 0.5);
@@ -1432,6 +1894,7 @@ public class MainForceStrategyWithOrderBook implements Trader {
      * @return 洗盤量
      */
     public int calculateWashVolume(double volatility) {
+        assertCareerDecisionMutationAdmitted();
         return Math.max((int) (volatility * 1000), 50); // 最少 50 股
     }
 
@@ -1441,6 +1904,7 @@ public class MainForceStrategyWithOrderBook implements Trader {
      * @return 拉抬量
      */
     public int calculateLiftVolume() {
+        assertCareerDecisionMutationAdmitted();
         return random.nextInt(500) + 1; // 1~500 股
     }
 
@@ -1450,6 +1914,7 @@ public class MainForceStrategyWithOrderBook implements Trader {
      * @return 賣出量
      */
     public int calculateSellVolume() {
+        assertCareerDecisionMutationAdmitted();
         int hold = getAccumulatedStocks();
         if (hold <= 0) {
             return 0;
@@ -1493,6 +1958,20 @@ public class MainForceStrategyWithOrderBook implements Trader {
         return averageCostPrice;
     }
 
+    private void assertCareerDecisionMutationAdmitted() {
+        if (model != null && model.isCareerSession()) {
+            model.assertCareerOrderAdmissionAllowed(
+                    StockMarketModel.CareerOrderMutation.PROCESS_ORDERS, null, this);
+        }
+    }
+
+    private void assertCareerTradeMutationAdmitted() {
+        if (model != null && model.isCareerSession()) {
+            model.assertCareerOrderAdmissionAllowed(
+                    StockMarketModel.CareerOrderMutation.RECORD_TRANSACTION, null, this);
+        }
+    }
+
     /**
      * 計算風險係數
      */
@@ -1530,8 +2009,8 @@ public class MainForceStrategyWithOrderBook implements Trader {
             // 4) 波動風險（波動大時提高保守程度）
             double vol = 0.0;
             try {
-                if (model != null && model.getMarketAnalyzer() != null) {
-                    vol = Math.max(0.0, model.getMarketAnalyzer().calculateVolatility());
+                if (model != null && model.hasMarketAnalyzerForActor()) {
+                    vol = Math.max(0.0, model.calculateMarketVolatilityForActor());
                 }
         } catch (Exception ignore) { logOptionalFailure(ignore); }
             double volatilityRisk = clamp(vol / Math.max(0.005, riskVolatilityFull), 0.0, 1.0);
@@ -1539,8 +2018,8 @@ public class MainForceStrategyWithOrderBook implements Trader {
             // 5) 下行趨勢風險（僅在持倉曝險高時加重）
             double trendRisk = 0.0;
             try {
-                if (model != null && model.getMarketAnalyzer() != null) {
-                    double trend = model.getMarketAnalyzer().getRecentPriceTrend();
+                if (model != null && model.hasMarketAnalyzerForActor()) {
+                    double trend = model.getRecentMarketPriceTrendForActor();
                     trendRisk = clamp((-trend) / Math.max(0.005, riskTrendDownFull), 0.0, 1.0) * exposureRisk;
                 }
         } catch (Exception ignore) { logOptionalFailure(ignore); }
@@ -1557,6 +2036,7 @@ public class MainForceStrategyWithOrderBook implements Trader {
             }
             return clamp(risk, 0.0, 1.0);
         } catch (Exception e) {
+            if (model != null) model.markCareerNpcDecisionCaptureInDoubt();
             return 0.0;
         }
     }
@@ -1573,26 +2053,14 @@ public class MainForceStrategyWithOrderBook implements Trader {
     private InOutTapeSignal computeInOutAndSpeed() {
         InOutTapeSignal s = new InOutTapeSignal();
         try {
-            java.util.List<Transaction> recent = model.getRecentTransactions(50);
-            if (recent.isEmpty()) return s;
-            long now = clock.millis();
-            long earliest = recent.get(0).getTimestamp();
-            long spanMs = Math.max(1000L, now - earliest);
-            long inVol = 0, outVol = 0, vol = 0;
-            int buyTicks = 0, sellTicks = 0;
-            for (Transaction t : recent) {
-                vol += t.getVolume();
-                // 以 buyerInitiated 判定：買方主動=外盤；賣方主動=內盤
-                if (t.isBuyerInitiated()) { outVol += t.getVolume(); buyTicks++; } else { inVol += t.getVolume(); sellTicks++; }
-            }
-            long tot = Math.max(1, inVol + outVol);
-            s.inPct = (int)Math.round(inVol * 100.0 / tot);
-            s.outPct = 100 - s.inPct;
-            double secs = spanMs / 1000.0;
-            s.tps = recent.size() / Math.max(1.0, secs);
-            s.vps = vol / Math.max(1.0, secs);
-            int n = Math.max(1, buyTicks + sellTicks);
-            s.tickImbalance = (buyTicks - sellTicks) / (double) n; // >0 偏多，<0 偏空
+            StockMarketModel.RecentTradeFlowMetrics metrics =
+                    model.recentTradeFlowMetricsForStrategy(50, clock.millis());
+            if (metrics.sampleCount() == 0) return s;
+            s.inPct = metrics.inPercentage();
+            s.outPct = metrics.outPercentage();
+            s.tps = metrics.tradesPerSecond();
+            s.vps = metrics.volumePerSecond();
+            s.tickImbalance = metrics.tickImbalance(); // >0 偏多，<0 偏空
         } catch (Exception ignore) { logOptionalFailure(ignore); }
         return s;
     }
@@ -1617,8 +2085,8 @@ public class MainForceStrategyWithOrderBook implements Trader {
     private double computeTechScale() {
         double scale = 1.0;
         try {
-            double macdHist = model != null ? model.getLastMacdHist() : Double.NaN;
-            double kVal = model != null ? model.getLastK() : Double.NaN;
+            double macdHist = model != null ? model.readLastMacdHistForActor() : Double.NaN;
+            double kVal = model != null ? model.readLastKForActor() : Double.NaN;
             if (!Double.isNaN(macdHist)) {
                 double adj = Math.max(-0.2, Math.min(0.2, macdHist * 0.5)); // ±20%
                 scale *= (1.0 + adj);
@@ -1636,8 +2104,10 @@ public class MainForceStrategyWithOrderBook implements Trader {
     private void manageOutdatedOrders() {
         if (orderBook == null || model == null) return;
         
-        double currentPrice = model.getStock().getPrice();
-        double sma = model.getMarketAnalyzer().calculateSMA();
+        double currentPrice = model.isCareerInformationRestricted()
+                ? stock.getPrice()
+                : model.getStock().getPrice();
+        double sma = model.calculateMarketSmaForActor();
         
         List<Order> myOrders = new ArrayList<>();
         myOrders.addAll(orderBook.getBuyOrders().stream()
@@ -1696,12 +2166,14 @@ public class MainForceStrategyWithOrderBook implements Trader {
             
             // 執行取消
             if (shouldCancel) {
-                orderBook.cancelOrder(order.getId());
-                orderAges.remove(order.getId());
-                logger.info(String.format(
-                    "[主力訂單管理] 取消%s訂單，價格=%.2f，原因=%s，階段=%s",
-                    order.getType(), order.getPrice(), reason, phase.name()
-                ), "ORDER_MANAGEMENT");
+                boolean cancelled = orderBook.cancelOrder(order.getId());
+                if (cancelled || !model.isCareerSession()) {
+                    orderAges.remove(order.getId());
+                    logger.info(String.format(
+                        "[主力訂單管理] 取消%s訂單，價格=%.2f，原因=%s，階段=%s",
+                        order.getType(), order.getPrice(), reason, phase.name()
+                    ), "ORDER_MANAGEMENT");
+                }
             }
         }
     }

@@ -18,17 +18,27 @@ import java.util.function.DoubleUnaryOperator;
 public final class InstitutionalDecisionSource {
     private final InstitutionalProfile profile;
     private final Random random;
+    private final boolean profileWasCallerSupplied;
 
     public InstitutionalDecisionSource(InstitutionalTraderAI.Type type, Random random) {
-        this(InstitutionalProfile.from(type), random);
+        this(InstitutionalProfile.forDecisionEngine(type), random, false);
     }
 
     public InstitutionalDecisionSource(InstitutionalProfile profile, Random random) {
+        this(profile, random, true);
+    }
+
+    private InstitutionalDecisionSource(
+            InstitutionalProfile profile, Random random, boolean profileWasCallerSupplied) {
         this.profile = Objects.requireNonNull(profile, "profile");
         this.random = Objects.requireNonNull(random, "random");
+        this.profileWasCallerSupplied = profileWasCallerSupplied;
     }
 
     public InstitutionalProfile profile() {
+        if (!profileWasCallerSupplied) {
+            throw new IllegalStateException("Institutional strategy profile is not publicly available");
+        }
         return profile;
     }
 

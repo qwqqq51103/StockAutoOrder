@@ -1,5 +1,7 @@
 package StockMainAction.model.agent;
 
+import StockMainAction.model.RestoreMutationGuard;
+
 import StockMainAction.model.account.AccountSnapshot;
 import StockMainAction.model.agent.NamedAgentRuntime.Support.DecisionEvidence;
 import StockMainAction.model.agent.NamedAgentRuntime.Support.ExecutionEvidence;
@@ -21,6 +23,7 @@ import java.util.Objects;
  */
 public final class LaoWangRuntimeSupport
         implements NamedAgentRuntime.Support, RetailRuntimeSupport {
+    private final RestoreMutationGuard restoreMutationGuard = new RestoreMutationGuard();
     private final String actorAgentId;
     private boolean aggressiveOpportunity;
     private long sourceEvaluations;
@@ -136,6 +139,51 @@ public final class LaoWangRuntimeSupport
                 lastGoalProgress);
     }
 
+    public synchronized ContinuationState captureContinuationState() {
+        return new ContinuationState(ContinuationState.CURRENT_VERSION,
+                snapshot(), lastSourceEvaluationTick);
+    }
+
+    public synchronized void restoreContinuationState(ContinuationState restored) {
+        restoreMutationGuard.assertAllowed();
+        validateContinuationState(restored, Long.MAX_VALUE);
+        Snapshot state = restored.snapshot();
+        aggressiveOpportunity = state.aggressiveOpportunity();
+        sourceEvaluations = state.sourceEvaluations();
+        gateBlocks = state.gateBlocks();
+        executionAttempts = state.executionAttempts();
+        acceptedExecutions = state.acceptedExecutions();
+        rejectedExecutions = state.rejectedExecutions();
+        holdDecisions = state.holdDecisions();
+        waitDecisions = state.waitDecisions();
+        allowedDecisions = state.allowedDecisions();
+        riskOverrideDecisions = state.riskOverrideDecisions();
+        lastDecision = state.lastDecision();
+        lastExecution = state.lastExecution();
+        lastAccountObservation = state.lastAccountObservation();
+        lastOpenOrderObservation = state.lastOpenOrderObservation();
+        lastGoalProgress = state.lastGoalProgress();
+        lastSourceEvaluationTick = restored.lastSourceEvaluationTick();
+    }
+
+    public void bindRestoreMutationGuard(Runnable guard) { restoreMutationGuard.bind(guard); }
+
+    public synchronized void validateContinuationState(
+            ContinuationState restored, long simulationTick) {
+        Objects.requireNonNull(restored, "restored");
+        Snapshot state = restored.snapshot();
+        if (simulationTick < 0 || !actorAgentId.equals(state.actorAgentId())
+                || restored.lastSourceEvaluationTick() > simulationTick
+                || state.lastDecision() != null && state.lastDecision().tick() > simulationTick
+                || state.lastExecution() != null && state.lastExecution().tick() > simulationTick
+                || state.lastAccountObservation() != null
+                        && state.lastAccountObservation().tick() > simulationTick
+                || state.lastOpenOrderObservation() != null
+                        && state.lastOpenOrderObservation().tick() > simulationTick) {
+            throw new IllegalArgumentException("invalid Lao Wang support continuation state");
+        }
+    }
+
     public static Snapshot empty(String actorAgentId) {
         return new Snapshot(
                 actorAgentId, false, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -212,6 +260,18 @@ public final class LaoWangRuntimeSupport
                     || holdDecisions < 0 || waitDecisions < 0 || allowedDecisions < 0
                     || riskOverrideDecisions < 0) {
                 throw new IllegalArgumentException("diagnostic counters must not be negative");
+            }
+        }
+    }
+
+    public record ContinuationState(
+            int version, Snapshot snapshot, int lastSourceEvaluationTick) {
+        public static final int CURRENT_VERSION = 1;
+
+        public ContinuationState {
+            snapshot = Objects.requireNonNull(snapshot, "snapshot");
+            if (version != CURRENT_VERSION || lastSourceEvaluationTick < -1) {
+                throw new IllegalArgumentException("invalid Lao Wang support continuation");
             }
         }
     }

@@ -2,20 +2,23 @@ package StockMainAction.model.bot;
 
 import java.util.EnumMap;
 import java.util.Map;
-import java.util.Random;
+import StockMainAction.model.RestoreMutationGuard;
+import StockMainAction.model.random.DeterministicRandom;
+import StockMainAction.model.random.StatefulRandom;
 
 /**
  * Regime-aware contextual bandit. Rewards are derived from observable account equity and
  * inventory changes, so rejected or unfilled orders cannot be mistaken for successful trades.
  */
 public class AdaptiveBotStrategy implements BotStrategy {
+    private final RestoreMutationGuard restoreMutationGuard = new RestoreMutationGuard();
     private static final double LEARNING_RATE = 0.18;
     private final BotSignalEngine signals = new BotSignalEngine();
     private final BotRiskManager riskManager = new BotRiskManager();
     private final SmartOrderPlanner orderPlanner = new SmartOrderPlanner();
     private final BotPersonality personality;
     private final boolean learningEnabled;
-    private final Random activityRandom;
+    private final DeterministicRandom activityRandom;
     private volatile RetailBotConfig config = RetailBotConfig.defaults();
     private final EnumMap<MarketRegime, EnumMap<StrategyArm, ArmStats>> bandit = new EnumMap<>(MarketRegime.class);
     private StrategyArm previousArm;
@@ -47,7 +50,7 @@ public class AdaptiveBotStrategy implements BotStrategy {
     AdaptiveBotStrategy(BotPersonality personality, boolean learningEnabled, long activitySeed) {
         this.personality = personality == null ? BotPersonality.BALANCED : personality;
         this.learningEnabled = learningEnabled;
-        this.activityRandom = new Random(activitySeed);
+        this.activityRandom = new DeterministicRandom(activitySeed);
         for (MarketRegime regime : MarketRegime.values()) {
             EnumMap<StrategyArm, ArmStats> arms = new EnumMap<>(StrategyArm.class);
             for (StrategyArm arm : StrategyArm.values()) arms.put(arm, new ArmStats());
@@ -142,6 +145,127 @@ public class AdaptiveBotStrategy implements BotStrategy {
     }
 
     public synchronized String status() { return status; }
+
+    /** Exposes only the stateful gameplay stream to the owning runtime registry. */
+    public StatefulRandom gameplayRandom() { return activityRandom; }
+
+    /** Captures adaptive signal memory and cooldown state without live references. */
+    public synchronized BotStrategyContinuationState captureContinuationState() {
+        EnumMap<MarketRegime, Map<StrategyArm, BotStrategyContinuationState.ArmState>> arms =
+                new EnumMap<>(MarketRegime.class);
+        for (Map.Entry<MarketRegime, EnumMap<StrategyArm, ArmStats>> entry : bandit.entrySet()) {
+            EnumMap<StrategyArm, BotStrategyContinuationState.ArmState> values =
+                    new EnumMap<>(StrategyArm.class);
+            for (Map.Entry<StrategyArm, ArmStats> arm : entry.getValue().entrySet()) {
+                values.put(arm.getKey(), new BotStrategyContinuationState.ArmState(
+                        arm.getValue().value, arm.getValue().count));
+            }
+            arms.put(entry.getKey(), values);
+        }
+        return new BotStrategyContinuationState(signals.captureContinuationState(), arms,
+                previousArm, previousRegime, previousAction, previousEquity, previousStocks,
+                peakEquity, cooldownUntilTick, cooldownCommitMode,
+                lastSuggestedTradeCooldownTicks, riskPauseStarted, lastInventoryChangeTick,
+                inventoryObserved, referencePrice);
+    }
+
+    /** Copies the complete raw owner state without continuation DTO normalization. */
+    public synchronized AdaptiveBotStrategyOwnerState captureOwnerState() {
+        EnumMap<MarketRegime, Map<StrategyArm, BotStrategyContinuationState.ArmState>> arms =
+                new EnumMap<>(MarketRegime.class);
+        for (Map.Entry<MarketRegime, EnumMap<StrategyArm, ArmStats>> entry : bandit.entrySet()) {
+            EnumMap<StrategyArm, BotStrategyContinuationState.ArmState> values =
+                    new EnumMap<>(StrategyArm.class);
+            for (Map.Entry<StrategyArm, ArmStats> arm : entry.getValue().entrySet()) {
+                values.put(arm.getKey(), new BotStrategyContinuationState.ArmState(
+                        arm.getValue().value, arm.getValue().count));
+            }
+            arms.put(entry.getKey(), Map.copyOf(values));
+        }
+        RetailBotConfig currentConfig = config;
+        StockMainAction.model.game.MarketEventDefinition.Effect currentEventEffect = eventEffect;
+        return new AdaptiveBotStrategyOwnerState(personality, learningEnabled,
+                currentConfig, signals.captureContinuationState(), arms,
+                previousArm, previousRegime, previousAction, previousEquity, previousStocks,
+                peakEquity, cooldownUntilTick, cooldownCommitMode,
+                lastSuggestedTradeCooldownTicks, riskPauseStarted, lastInventoryChangeTick,
+                inventoryObserved, referencePrice, currentEventEffect);
+    }
+
+    /** Restores the complete exact Career owner state without deciding or normalizing it. */
+    synchronized void restoreCareerOwnerState(AdaptiveBotStrategyOwnerState state) {
+        restoreMutationGuard.assertAllowed();
+        if (state == null || state.personality() != personality
+                || state.learningEnabled() != learningEnabled
+                || !StockMainAction.model.game.MarketEventDefinition.Effect.none()
+                        .equals(state.eventEffect())) {
+            throw new IllegalArgumentException(
+                    "Career adaptive bot owner is incompatible with this strategy");
+        }
+        signals.restoreContinuationState(state.signal());
+        for (MarketRegime regime : MarketRegime.values()) {
+            EnumMap<StrategyArm, ArmStats> targetArms = bandit.get(regime);
+            Map<StrategyArm, BotStrategyContinuationState.ArmState> restoredArms =
+                    state.bandit().get(regime);
+            for (StrategyArm arm : StrategyArm.values()) {
+                BotStrategyContinuationState.ArmState restored = restoredArms.get(arm);
+                ArmStats target = targetArms.get(arm);
+                target.value = restored.value();
+                target.count = restored.count();
+            }
+        }
+        config = state.config();
+        eventEffect = state.eventEffect();
+        previousArm = state.previousArm();
+        previousRegime = state.previousRegime();
+        previousAction = state.previousAction();
+        previousEquity = state.previousEquity();
+        previousStocks = state.previousStocks();
+        peakEquity = state.peakEquity();
+        cooldownUntilTick = state.cooldownUntilTick();
+        cooldownCommitMode = state.cooldownCommitMode();
+        lastSuggestedTradeCooldownTicks = state.lastSuggestedTradeCooldownTicks();
+        riskPauseStarted = state.riskPauseStarted();
+        lastInventoryChangeTick = state.lastInventoryChangeTick();
+        inventoryObserved = state.inventoryObserved();
+        referencePrice = state.referencePrice();
+    }
+
+    /** Restores adaptive state at a detached session boundary without a decision. */
+    public synchronized void restoreContinuationState(BotStrategyContinuationState state) {
+        restoreMutationGuard.assertAllowed();
+        if (state == null) return;
+        signals.restoreContinuationState(state.signal());
+        for (MarketRegime regime : MarketRegime.values()) {
+            EnumMap<StrategyArm, ArmStats> values = bandit.get(regime);
+            Map<StrategyArm, BotStrategyContinuationState.ArmState> restored =
+                    state.bandit().getOrDefault(regime, Map.of());
+            for (StrategyArm arm : StrategyArm.values()) {
+                BotStrategyContinuationState.ArmState armState = restored.get(arm);
+                ArmStats target = values.get(arm);
+                target.value = armState == null ? 0.0 : armState.value();
+                target.count = armState == null ? 0 : armState.count();
+            }
+        }
+        previousArm = state.previousArm();
+        previousRegime = state.previousRegime();
+        previousAction = state.previousAction();
+        previousEquity = state.previousEquity();
+        previousStocks = state.previousStocks();
+        peakEquity = state.peakEquity();
+        cooldownUntilTick = state.cooldownUntilTick();
+        cooldownCommitMode = state.cooldownCommitMode();
+        lastSuggestedTradeCooldownTicks = state.lastSuggestedTradeCooldownTicks();
+        riskPauseStarted = state.riskPauseStarted();
+        lastInventoryChangeTick = state.lastInventoryChangeTick();
+        inventoryObserved = state.inventoryObserved();
+        referencePrice = state.referencePrice();
+    }
+
+    @Override
+    public void bindRestoreMutationGuard(Runnable guard) {
+        restoreMutationGuard.bind(guard);
+    }
 
     /** Kevin-only opt-in seam; the default source cadence remains unchanged. */
     @Override

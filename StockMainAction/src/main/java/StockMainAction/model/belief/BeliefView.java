@@ -49,6 +49,20 @@ public final class BeliefView {
         return find(key).map(BeliefSnapshot::isUnknown).orElse(true);
     }
 
+    @Override
+    public boolean equals(Object other) {
+        if (this == other) return true;
+        if (!(other instanceof BeliefView value)) return false;
+        return observedTick == value.observedTick
+                && ownerActorId.equals(value.ownerActorId)
+                && snapshots.equals(value.snapshots);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(ownerActorId, observedTick, snapshots);
+    }
+
     /** Stable diagnostic fingerprint; it does not use random, object identity, or UUIDs. */
     public String fingerprint() {
         StringBuilder value = new StringBuilder(ownerActorId).append('|').append(observedTick);

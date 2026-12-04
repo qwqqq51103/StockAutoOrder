@@ -1,5 +1,7 @@
 package StockMainAction.model.agent.policy;
 
+import StockMainAction.model.RestoreMutationGuard;
+
 import StockMainAction.model.agent.AgentGoal;
 import StockMainAction.model.agent.GoalProgress;
 import StockMainAction.model.agent.GoalState;
@@ -21,6 +23,8 @@ import java.util.Objects;
  * normalized tactical/execution observations.</p>
  */
 public final class LaoWangGoalLifecyclePolicy {
+    private final RestoreMutationGuard restoreMutationGuard = new RestoreMutationGuard();
+    public void bindRestoreMutationGuard(Runnable guard) { restoreMutationGuard.bind(guard); }
     public static final int OPPOSITE_EVIDENCE_THRESHOLD = 300;
     public static final double WEIGHTED_OPPOSITE_PRESSURE_THRESHOLD = 180.0;
     public static final int NO_PROGRESS_THRESHOLD = 500;
@@ -187,6 +191,36 @@ public final class LaoWangGoalLifecyclePolicy {
                 Map.copyOf(sameDirectionCooldownUntil));
     }
 
+    /** Captures the raw lifecycle clocks and cached same-tick result. */
+    public synchronized ContinuationState captureContinuationState() {
+        return new ContinuationState(ContinuationState.CURRENT_VERSION,
+                currentGoalId, currentGoalType, lastGoalState, oppositeEvidenceCount,
+                weightedOppositePressure, firstOppositeActiveAge,
+                lastMeaningfulProgressActiveAge, lastMeaningfulProgressShares,
+                activeGoalAge, lastEvaluatedTick, lastTerminationReason,
+                sameDirectionCooldownUntil, lastEvaluation);
+    }
+
+    /** Restores an exact detached lifecycle state without evaluating a Goal. */
+    public synchronized void restoreContinuationState(ContinuationState restored) {
+        restoreMutationGuard.assertAllowed();
+        Objects.requireNonNull(restored, "restored");
+        currentGoalId = restored.currentGoalId();
+        currentGoalType = restored.currentGoalType();
+        lastGoalState = restored.lastGoalState();
+        oppositeEvidenceCount = restored.oppositeEvidenceCount();
+        weightedOppositePressure = restored.weightedOppositePressure();
+        firstOppositeActiveAge = restored.firstOppositeActiveAge();
+        lastMeaningfulProgressActiveAge = restored.lastMeaningfulProgressActiveAge();
+        lastMeaningfulProgressShares = restored.lastMeaningfulProgressShares();
+        activeGoalAge = restored.activeGoalAge();
+        lastEvaluatedTick = restored.lastEvaluatedTick();
+        lastTerminationReason = restored.lastTerminationReason();
+        sameDirectionCooldownUntil.clear();
+        sameDirectionCooldownUntil.putAll(restored.sameDirectionCooldownUntil());
+        lastEvaluation = restored.lastEvaluation();
+    }
+
     private void startGoal(AgentGoal goal, GoalProgress progress, int tick) {
         currentGoalId = goal.goalId();
         currentGoalType = goal.goalType();
@@ -325,6 +359,63 @@ public final class LaoWangGoalLifecyclePolicy {
             if (outcome == Outcome.TARGET_REACHED
                     && terminationReason != GoalTerminationReason.TARGET_REACHED) {
                 throw new IllegalArgumentException("completion outcome requires target reason");
+            }
+        }
+    }
+
+    public record ContinuationState(
+            int version,
+            String currentGoalId,
+            GoalType currentGoalType,
+            GoalState lastGoalState,
+            int oppositeEvidenceCount,
+            double weightedOppositePressure,
+            int firstOppositeActiveAge,
+            int lastMeaningfulProgressActiveAge,
+            long lastMeaningfulProgressShares,
+            int activeGoalAge,
+            int lastEvaluatedTick,
+            GoalTerminationReason lastTerminationReason,
+            Map<GoalType, Integer> sameDirectionCooldownUntil,
+            Evaluation lastEvaluation) {
+        public static final int CURRENT_VERSION = 1;
+
+        public ContinuationState {
+            currentGoalId = currentGoalId == null ? "" : currentGoalId.strip();
+            sameDirectionCooldownUntil = sameDirectionCooldownUntil == null
+                    ? Map.of() : Map.copyOf(sameDirectionCooldownUntil);
+            if (version != CURRENT_VERSION || oppositeEvidenceCount < 0
+                    || !Double.isFinite(weightedOppositePressure)
+                    || weightedOppositePressure < 0.0 || firstOppositeActiveAge < -1
+                    || lastMeaningfulProgressActiveAge < 0
+                    || lastMeaningfulProgressShares < 0 || activeGoalAge < 0
+                    || lastEvaluatedTick < -1) {
+                throw new IllegalArgumentException("invalid Lao Wang lifecycle continuation");
+            }
+            boolean hasGoal = !currentGoalId.isEmpty();
+            if (hasGoal != (currentGoalType != null)
+                    || hasGoal != (lastGoalState != null)
+                    || hasGoal != (lastEvaluatedTick >= 0)
+                    || firstOppositeActiveAge > activeGoalAge
+                    || lastMeaningfulProgressActiveAge > activeGoalAge) {
+                throw new IllegalArgumentException("inconsistent Lao Wang lifecycle owner state");
+            }
+            if (!hasGoal && (oppositeEvidenceCount != 0
+                    || weightedOppositePressure != 0.0 || firstOppositeActiveAge != -1
+                    || activeGoalAge != 0 || lastMeaningfulProgressShares != 0
+                    || lastTerminationReason != null || lastEvaluation != null)) {
+                throw new IllegalArgumentException("empty lifecycle owner has non-empty clocks");
+            }
+            for (Map.Entry<GoalType, Integer> cooldown : sameDirectionCooldownUntil.entrySet()) {
+                if (cooldown.getKey() == null || cooldown.getValue() == null
+                        || cooldown.getValue() < 0) {
+                    throw new IllegalArgumentException("invalid Lao Wang lifecycle cooldown");
+                }
+            }
+            if (lastEvaluation != null && (!lastEvaluation.goalId().equals(currentGoalId)
+                    || lastEvaluation.goalType() != currentGoalType
+                    || lastEvaluation.tick() != lastEvaluatedTick)) {
+                throw new IllegalArgumentException("cached lifecycle evaluation owner mismatch");
             }
         }
     }

@@ -59,6 +59,7 @@
 ## Project Skills
 
 - `stock-main-action-domain`：`StockMainAction` 專案架構、撮合/帳務一致性、策略流程、Swing UI 與 Maven 驗證流程。
+- `java-swing-ui`：StockMainAction 專案化 Swing UI 建立、排版、EDT、生命週期、資訊邊界與視覺檢查流程。
 ## GDD 與長期玩法開發規範
 
 ### Project Vision

@@ -1,0 +1,60 @@
+{
+  "schemaVersion" : 1,
+  "title" : "Autonomous Swing QA",
+  "run" : 19,
+  "status" : "WARNING",
+  "scope" : "GLOBAL",
+  "affectedUi" : [ "StockMainAction.MatchingEnginePanel", "StockMainAction.devtools.uiqa.TradingSwingUiPreviewProvider$PreviewShell", "StockMainAction.devtools.workflow.view.AcceptanceCriteriaPanel", "StockMainAction.devtools.workflow.view.EvidencePanel", "StockMainAction.devtools.workflow.view.OverviewPanel", "StockMainAction.devtools.workflow.view.PhasePanel", "StockMainAction.devtools.workflow.view.ProjectDevelopmentControlCenterWindow", "StockMainAction.devtools.workflow.view.ReviewPanel", "StockMainAction.devtools.workflow.view.RoutingPanel", "StockMainAction.devtools.workflow.view.WorkflowPanel", "StockMainAction.util.logging.LogViewerWindow", "StockMainAction.view.ControlView", "StockMainAction.view.MainView", "StockMainAction.view.MainView$DeltaPanel", "StockMainAction.view.MainView$InOutAnalyticsPanel", "StockMainAction.view.MainView$NoiseStatsPanel", "StockMainAction.view.MainView$RatioBar", "StockMainAction.view.MainView$SignalIndicatorPanel", "StockMainAction.view.MainView$SparkPanel", "StockMainAction.view.MainView$TapePanel", "StockMainAction.view.OrderBookView$CumulativeDeltaPanel", "StockMainAction.view.OrderBookView$InOutRatioBar", "StockMainAction.view.OrderBookView$RatioSparklinePanel", "StockMainAction.view.OrderViewer", "StockMainAction.view.OrderViewer$TraderAnalysisPanel", "StockMainAction.view.TransactionHistoryViewer", "StockMainAction.view.components.GameDashboardPanel", "StockMainAction.view.components.PersonalStatsPanel", "StockMainAction.view.components.PriceAlertPanel", "StockMainAction.view.components.QuickTradeConfigDialog", "StockMainAction.view.components.QuickTradePanel", "StockMainAction.view.components.RiskControlPanel", "StockMainAction.view.formal.FormalTradingScreenPanel", "StockMainAction.view.main.IndicatorSettingsPanel", "StockMainAction.view.main.KlineQuickControlBar", "StockMainAction.view.main.MainDashboardStrip", "StockMainAction.view.main.MainForceLimitsPanel", "StockMainAction.view.main.MainWindowShell", "StockMainAction.view.main.MarketChartPanel", "StockMainAction.view.main.MarketEventSettingsPanel", "StockMainAction.view.main.MarketOverviewPanel", "StockMainAction.view.main.NoiseTradingSettingsPanel", "StockMainAction.view.main.RetailStrategySettingsPanel", "StockMainAction.view.main.SlippageSettingsPanel", "StockMainAction.view.trading.MarketChartPanel", "StockMainAction.view.trading.MarketIntelligencePanel", "StockMainAction.view.trading.MarketIntelligencePanel$ActivitySlot", "StockMainAction.view.trading.MarketIntelligencePanel$IntelligenceContentPanel", "StockMainAction.view.trading.MarketIntelligencePanel$RecentChangeSlot", "StockMainAction.view.trading.MarketIntelligencePanel$StatusTileSlot", "StockMainAction.view.trading.ModernTradingWindow", "StockMainAction.view.trading.OrderBookPanel", "StockMainAction.view.trading.OrderBookPanel$BookSidePanel", "StockMainAction.view.trading.OrderEntryPanel", "StockMainAction.view.trading.PortfolioSummaryPanel", "StockMainAction.view.trading.SaveGameManagerDialog", "StockMainAction.view.trading.SaveGameManagerDialog$SaveCellRenderer", "StockMainAction.view.trading.TradingDesktopPanel", "StockMainAction.view.trading.TradingDetailPanel", "StockMainAction.view.trading.TradingHeaderPanel", "StockMainAction.view.trading.TradingStatusBar", "StockMainAction.view.transaction.TransactionHistoryPanel", "StockMainAction.view.transaction.TransactionHistoryPanel$TransactionChartPanel" ],
+  "discovery" : {
+    "safePreviewRootCount" : 8,
+    "candidateCount" : 63,
+    "selectedCandidateCount" : 63
+  },
+  "rendering" : {
+    "output" : "C:\\Users\\chiat\\Desktop\\自動掛單版本\\artifacts\\ui-qa\\run-019\\after",
+    "componentCount" : 3220,
+    "screenshotCount" : 86
+  },
+  "inspector" : {
+    "report" : "C:\\Users\\chiat\\Desktop\\自動掛單版本\\artifacts\\ui-qa\\run-019\\ui-report.json",
+    "issueCount" : 289,
+    "status" : "WARNING"
+  },
+  "visualReview" : {
+    "status" : "PENDING_AGENT_REVIEW",
+    "instruction" : "Read representative PNGs with the visual inspection tool before accepting the run."
+  },
+  "regression" : {
+    "availability" : "AVAILABLE",
+    "baselineKind" : "previous-run-after",
+    "beforeDirectory" : "C:\\Users\\chiat\\Desktop\\自動掛單版本\\artifacts\\ui-qa\\run-019\\before",
+    "afterDirectory" : "C:\\Users\\chiat\\Desktop\\自動掛單版本\\artifacts\\ui-qa\\run-019\\after",
+    "screenshotCountDelta" : 86,
+    "componentCountDelta" : 3220,
+    "inspectorIssueDelta" : 289,
+    "screenshots" : {
+      "after" : 86,
+      "identical" : 1,
+      "removed" : 0,
+      "added" : 85,
+      "changed" : 0,
+      "before" : 1
+    },
+    "roots" : {
+      "missing" : [ ],
+      "after" : [ "provider-trading-desktop-preview", "screen-StockMainAction.view.trading.MarketChartPanel", "screen-StockMainAction.view.trading.MarketIntelligencePanel", "screen-StockMainAction.view.trading.OrderBookPanel", "screen-StockMainAction.view.trading.PortfolioSummaryPanel", "screen-StockMainAction.view.trading.TradingHeaderPanel", "screen-StockMainAction.view.trading.TradingStatusBar", "screen-StockMainAction.MatchingEnginePanel" ],
+      "added" : [ "provider-trading-desktop-preview", "screen-StockMainAction.view.trading.MarketChartPanel", "screen-StockMainAction.view.trading.MarketIntelligencePanel", "screen-StockMainAction.view.trading.OrderBookPanel", "screen-StockMainAction.view.trading.PortfolioSummaryPanel", "screen-StockMainAction.view.trading.TradingHeaderPanel", "screen-StockMainAction.view.trading.TradingStatusBar", "screen-StockMainAction.MatchingEnginePanel" ],
+      "before" : [ ]
+    },
+    "status" : "WARNING"
+  },
+  "native" : {
+    "status" : "NOT_EXECUTED",
+    "reason" : "Headless offscreen QA is the primary path."
+  },
+  "safety" : {
+    "productionWindows" : "SKIPPED_UNLESS_PREVIEW_PROVIDER",
+    "previewMode" : true,
+    "dangerousActions" : "NEVER_CLICK"
+  }
+}

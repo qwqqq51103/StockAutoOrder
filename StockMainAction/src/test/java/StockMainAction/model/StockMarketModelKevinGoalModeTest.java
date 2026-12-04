@@ -9,6 +9,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 public class StockMarketModelKevinGoalModeTest {
     @Test
@@ -61,6 +62,19 @@ public class StockMarketModelKevinGoalModeTest {
             assertTrue(diagnostics.strategyCycles() <= 200);
             assertTrue(diagnostics.waitDecisions() >= 0);
             assertTrue(diagnostics.allowedIntents() <= diagnostics.allowedProposals());
+        }
+    }
+
+    @Test
+    public void careerKevinDiagnosticsRejectsBeforeReadingOrMutatingOwnerState() {
+        try (StockMarketModel model = StockMarketModel.createCareerSession(
+                4_720L, Clock.systemUTC())) {
+            try {
+                model.getKevinGoalDiagnostics();
+                fail("Career must not expose Kevin runtime diagnostics");
+            } catch (IllegalStateException expected) {
+                // Career rejects the diagnostic seam before its runtime mutation.
+            }
         }
     }
 

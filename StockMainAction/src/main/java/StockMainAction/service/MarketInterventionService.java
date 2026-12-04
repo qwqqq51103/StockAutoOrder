@@ -1,9 +1,10 @@
 package StockMainAction.service;
 
 import StockMainAction.model.StockMarketModel;
-import StockMainAction.model.core.Order;
 import StockMainAction.model.core.OrderBook;
+import StockMainAction.model.core.OrderSide;
 import StockMainAction.model.core.Trader;
+import StockMainAction.persistence.session.GameSessionRuntime;
 import StockMainAction.util.logging.MarketLogger;
 import java.util.Objects;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -17,11 +18,15 @@ public final class MarketInterventionService implements AutoCloseable {
     private static final int MAX_PENDING_INTERVENTIONS = 4;
     private static final MarketLogger LOGGER = MarketLogger.getInstance();
 
-    private final StockMarketModel model;
+    private final GameSessionRuntime sessionRuntime;
     private final ThreadPoolExecutor executor;
 
     public MarketInterventionService(StockMarketModel model) {
-        this.model = Objects.requireNonNull(model, "model");
+        this(new GameSessionRuntime(Objects.requireNonNull(model, "model")));
+    }
+
+    public MarketInterventionService(GameSessionRuntime sessionRuntime) {
+        this.sessionRuntime = Objects.requireNonNull(sessionRuntime, "sessionRuntime");
         this.executor = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
                 new ArrayBlockingQueue<>(MAX_PENDING_INTERVENTIONS), task -> {
                     Thread thread = new Thread(task, "market-intervention");
@@ -43,6 +48,13 @@ public final class MarketInterventionService implements AutoCloseable {
     }
 
     private Result run(Request request) {
+        return sessionRuntime.withCurrentSession(model -> runOnModel(model, request));
+    }
+
+    private Result runOnModel(StockMarketModel model, Request request) {
+        if (model.isCareerSession()) {
+            throw new IllegalStateException("Career 場次不提供手動市場介入");
+        }
         OrderBook orderBook = model.getOrderBook();
         if (orderBook == null || model.getStock() == null) {
             throw new IllegalStateException("模型/訂單簿未初始化");
@@ -53,11 +65,11 @@ public final class MarketInterventionService implements AutoCloseable {
         }
 
         if (request.enableLiquidity()) {
-            seedLiquidity(actor, request);
+            seedLiquidity(model, actor, request);
             pause(50);
         }
         if (request.enableCounterWallSelfTrade()) {
-            seedCounterWall(actor, request);
+            seedCounterWall(model, actor, request);
             pause(50);
         }
 
@@ -78,7 +90,7 @@ public final class MarketInterventionService implements AutoCloseable {
         return new Result(request.totalQuantity() - remaining, request.useMainForce());
     }
 
-    private void seedLiquidity(Trader actor, Request request) {
+    private void seedLiquidity(StockMarketModel model, Trader actor, Request request) {
         try {
             OrderBook orderBook = model.getOrderBook();
             double last = model.getStock().getPrice();
@@ -100,7 +112,7 @@ public final class MarketInterventionService implements AutoCloseable {
                         last * 1.001, last * (1.0 + span), minPrice, maxPrice, orderBook);
                 if (buyPart > 0) {
                     Trader footing = request.useOtherTraderFooting()
-                            ? chooseFootingTrader(actor) : actor;
+                            ? chooseFootingTrader(model, actor) : actor;
                     placeBuyLayers(footing, buyPart, Math.max(1, request.depthLevels() / 2),
                             last * (1.0 - Math.min(0.02, slip * 0.6)),
                             last * (1.0 - Math.min(span + 0.02, slip * 0.95)),
@@ -112,7 +124,7 @@ public final class MarketInterventionService implements AutoCloseable {
         }
     }
 
-    private void seedCounterWall(Trader actor, Request request) {
+    private void seedCounterWall(StockMarketModel model, Trader actor, Request request) {
         try {
             OrderBook orderBook = model.getOrderBook();
             double last = model.getStock().getPrice();
@@ -138,7 +150,7 @@ public final class MarketInterventionService implements AutoCloseable {
         }
     }
 
-    private Trader chooseFootingTrader(Trader actor) {
+    private Trader chooseFootingTrader(StockMarketModel model, Trader actor) {
         Trader main = model.getMainForce();
         Trader user = model.getUserInvestor();
         if (actor == main && user != null) return user;
@@ -166,7 +178,8 @@ public final class MarketInterventionService implements AutoCloseable {
                     / Math.max(0.01, price));
             quantity = Math.min(quantity, affordable);
             if (quantity <= 0) break;
-            orderBook.submitBuyOrder(Order.createLimitBuyOrder(price, quantity, actor), price);
+            orderBook.submitBuyOrder(
+                    orderBook.createLimitOrder(OrderSide.BUY, price, quantity, actor), price);
         }
     }
 
@@ -187,7 +200,8 @@ public final class MarketInterventionService implements AutoCloseable {
             double ratio = layerCount == 1 ? 0.0 : i / (double) (layerCount - 1);
             double price = clamp(orderBook.adjustPriceToUnit(lowSell + (highSell - lowSell) * ratio),
                     minPrice, maxPrice);
-            orderBook.submitSellOrder(Order.createLimitSellOrder(price, quantity, actor), price);
+            orderBook.submitSellOrder(
+                    orderBook.createLimitOrder(OrderSide.SELL, price, quantity, actor), price);
         }
     }
 

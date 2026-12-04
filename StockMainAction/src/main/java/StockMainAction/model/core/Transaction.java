@@ -1,5 +1,7 @@
 package StockMainAction.model.core;
 
+import StockMainAction.model.CareerTransactionHistoryCapturePermit;
+import StockMainAction.model.CareerTransactionHistoryOwnerSnapshot;
 import java.util.ArrayList;
 import java.util.List;
 import java.time.Clock;
@@ -52,6 +54,15 @@ public class Transaction {
             this.timestamp = Objects.requireNonNull(clock, "clock").millis();
         }
 
+        private FillRecord(double price, int volume, String counterpartyType,
+                long timestamp, int orderBookDepth) {
+            this.price = price;
+            this.volume = volume;
+            this.counterpartyType = counterpartyType;
+            this.timestamp = timestamp;
+            this.orderBookDepth = orderBookDepth;
+        }
+
         // Getters
         public double getPrice() {
             return price;
@@ -90,6 +101,11 @@ public class Transaction {
     private Order sellOrder;
     private String buyerName;
     private String sellerName;
+    /** Stable detached participant metadata for historical records without live orders. */
+    private String restoredBuyerId;
+    private String restoredSellerId;
+    private String restoredBuyerAccountId;
+    private String restoredSellerAccountId;
 
     /** Called by the matching engine before publishing a committed fill. */
     void captureParticipants(Order buy, Order sell) {
@@ -114,7 +130,8 @@ public class Transaction {
                     .map(fill -> Trader.displayType(fill.getCounterpartyType())).distinct()
                     .collect(java.util.stream.Collectors.joining("、"));
         }
-        return "未記錄身分（舊資料）";
+        String restored = buyer ? restoredBuyerId : restoredSellerId;
+        return restored == null ? "未記錄身分（舊資料）" : restored;
     }
     private double price;
     private int volume;
@@ -148,6 +165,13 @@ public class Transaction {
     private double preTradePrice;               // 交易前股價
     private double postTradePrice;              // 交易後股價
     private int availableDepth;                 // 可用訂單簿深度
+    /** Simulation tick at which the matching engine published this record. */
+    private long simulationTick = -1;
+
+    private Transaction(Clock clock) {
+        this.clock = Objects.requireNonNull(clock, "clock");
+        this.fillRecords = new ArrayList<>();
+    }
 
     // === 原有構造函數（保持完全兼容） ===
     public Transaction(String id, Order buyOrder, Order sellOrder,
@@ -231,6 +255,201 @@ public class Transaction {
 
         // 設置買方發起標誌
         this.buyerInitiated = "MARKET_BUY".equals(orderType);
+    }
+
+    /** Pure data used by the restore-only transaction reconstruction seam. */
+    public record DetachedState(
+            String id,
+            long timestamp,
+            long ageMillisAtCapture,
+            double price,
+            int volume,
+            String orderType,
+            String transactionType,
+            String initiatingTraderType,
+            double estimatedPrice,
+            double averagePrice,
+            double slippage,
+            double slippagePercentage,
+            int requestedVolume,
+            int actualVolume,
+            boolean fullyFilled,
+            String failureReason,
+            double preTradePrice,
+            double postTradePrice,
+            boolean buyerInitiated,
+            String matchingMode,
+            long simulationTick,
+            String buyerId,
+            String sellerId,
+            String buyerAccountId,
+            String sellerAccountId) {
+        public DetachedState {
+            if (id == null || id.isBlank()) throw new IllegalArgumentException("transaction id is required");
+            if (!Double.isFinite(price) || !Double.isFinite(estimatedPrice)
+                    || !Double.isFinite(averagePrice) || !Double.isFinite(slippage)
+                    || !Double.isFinite(slippagePercentage) || !Double.isFinite(preTradePrice)
+                    || !Double.isFinite(postTradePrice) || volume < 0 || requestedVolume < 0
+                    || actualVolume < 0 || ageMillisAtCapture < -1 || simulationTick < -1) {
+                throw new IllegalArgumentException("invalid detached transaction state");
+            }
+        }
+    }
+
+    /**
+     * Reconstructs journal data without replaying a match, settlement, price
+     * update, listener callback, or transaction attribution callback.
+     */
+    public static Transaction restoreDetached(DetachedState state, Clock clock) {
+        Objects.requireNonNull(state, "state");
+        Clock restoreClock = Objects.requireNonNull(clock, "clock");
+        long restoredTimestamp = state.timestamp();
+        if (state.ageMillisAtCapture() >= 0) {
+            long now = restoreClock.millis();
+            restoredTimestamp = now < state.ageMillisAtCapture()
+                    ? Long.MIN_VALUE : now - state.ageMillisAtCapture();
+        }
+        boolean market = state.orderType() != null
+                && state.orderType().toUpperCase(java.util.Locale.ROOT).contains("MARKET");
+        Transaction transaction = market
+                ? new Transaction(state.id(), state.initiatingTraderType(), state.orderType(),
+                        state.requestedVolume(), state.estimatedPrice(), state.preTradePrice(), restoreClock)
+                : new Transaction(state.id(), null, null, state.price(), state.volume(),
+                        restoredTimestamp, restoreClock);
+        transaction.timestamp = restoredTimestamp;
+        transaction.price = state.price();
+        transaction.volume = state.volume();
+        transaction.orderType = state.orderType();
+        transaction.transactionType = state.transactionType() == null
+                ? (market ? TransactionType.MARKET_ORDER : TransactionType.LIMIT_ORDER)
+                : TransactionType.valueOf(state.transactionType());
+        transaction.isMarketOrder = market || transaction.transactionType == TransactionType.MARKET_ORDER;
+        transaction.initiatingTraderType = state.initiatingTraderType();
+        transaction.estimatedPrice = state.estimatedPrice();
+        transaction.averagePrice = state.averagePrice();
+        transaction.slippage = state.slippage();
+        transaction.slippagePercentage = state.slippagePercentage();
+        transaction.requestedVolume = state.requestedVolume();
+        transaction.actualVolume = state.actualVolume();
+        transaction.fullyFilled = state.fullyFilled();
+        transaction.failureReason = state.failureReason();
+        transaction.preTradePrice = state.preTradePrice();
+        transaction.postTradePrice = state.postTradePrice();
+        transaction.buyerInitiated = state.buyerInitiated();
+        transaction.matchingMode = state.matchingMode();
+        transaction.simulationTick = state.simulationTick();
+        transaction.restoredBuyerId = normalize(state.buyerId());
+        transaction.restoredSellerId = normalize(state.sellerId());
+        transaction.restoredBuyerAccountId = normalize(state.buyerAccountId());
+        transaction.restoredSellerAccountId = normalize(state.sellerAccountId());
+        transaction.fillRecords = new ArrayList<>();
+        return transaction;
+    }
+
+    /** Exact restore-only factory for the private detached Career history seam. */
+    static Transaction restoreCareerHistoryValue(
+            CareerTransactionHistoryOwnerSnapshot.TransactionValue value,
+            Order restoredBuyOrder, Order restoredSellOrder, Clock targetClock) {
+        Objects.requireNonNull(value, "value");
+        Objects.requireNonNull(restoredBuyOrder, "restoredBuyOrder");
+        Objects.requireNonNull(restoredSellOrder, "restoredSellOrder");
+        Transaction transaction = new Transaction(targetClock);
+        transaction.id = value.transactionId();
+        transaction.buyOrder = restoredBuyOrder;
+        transaction.sellOrder = restoredSellOrder;
+        transaction.buyerName = value.buyerName();
+        transaction.sellerName = value.sellerName();
+        transaction.restoredBuyerId = value.restoredBuyerId();
+        transaction.restoredSellerId = value.restoredSellerId();
+        transaction.restoredBuyerAccountId = value.restoredBuyerAccountId();
+        transaction.restoredSellerAccountId = value.restoredSellerAccountId();
+        transaction.price = value.price();
+        transaction.volume = value.volume();
+        transaction.timestamp = value.timestamp();
+        transaction.matchingMode = value.matchingMode();
+        transaction.buyerInitiated = value.buyerInitiated();
+        transaction.transactionType = value.transactionType();
+        transaction.isMarketOrder = value.marketOrder();
+        transaction.initiatingTraderType = value.initiatingTraderType();
+        transaction.orderType = value.orderType();
+        transaction.estimatedPrice = value.estimatedPrice();
+        transaction.averagePrice = value.averagePrice();
+        transaction.slippage = value.slippage();
+        transaction.slippagePercentage = value.slippagePercentage();
+        transaction.requestedVolume = value.requestedVolume();
+        transaction.actualVolume = value.actualVolume();
+        transaction.fullyFilled = value.fullyFilled();
+        transaction.failureReason = value.failureReason();
+        transaction.executionStartTime = value.executionStartTime();
+        transaction.executionEndTime = value.executionEndTime();
+        transaction.preTradePrice = value.preTradePrice();
+        transaction.postTradePrice = value.postTradePrice();
+        transaction.availableDepth = value.availableDepth();
+        transaction.simulationTick = value.simulationTick();
+        transaction.fillRecords = new ArrayList<>(value.fills().size());
+        for (CareerTransactionHistoryOwnerSnapshot.FillValue fill : value.fills()) {
+            transaction.fillRecords.add(new FillRecord(fill.price(), fill.volume(),
+                    fill.counterpartyType(), fill.timestamp(), fill.orderBookDepth()));
+        }
+        return transaction;
+    }
+
+    static boolean matchesCareerHistoryValue(Transaction transaction,
+            CareerTransactionHistoryOwnerSnapshot.TransactionValue value,
+            Order expectedBuyOrder, Order expectedSellOrder, Clock expectedClock) {
+        if (transaction == null || value == null || expectedBuyOrder == null
+                || expectedSellOrder == null || transaction.clock != expectedClock
+                || transaction.buyOrder != expectedBuyOrder
+                || transaction.sellOrder != expectedSellOrder
+                || !Objects.equals(transaction.id, value.transactionId())
+                || !Objects.equals(transaction.buyerName, value.buyerName())
+                || !Objects.equals(transaction.sellerName, value.sellerName())
+                || !Objects.equals(transaction.restoredBuyerId, value.restoredBuyerId())
+                || !Objects.equals(transaction.restoredSellerId, value.restoredSellerId())
+                || !Objects.equals(transaction.restoredBuyerAccountId,
+                        value.restoredBuyerAccountId())
+                || !Objects.equals(transaction.restoredSellerAccountId,
+                        value.restoredSellerAccountId())
+                || Double.compare(transaction.price, value.price()) != 0
+                || transaction.volume != value.volume()
+                || transaction.timestamp != value.timestamp()
+                || !Objects.equals(transaction.matchingMode, value.matchingMode())
+                || transaction.buyerInitiated != value.buyerInitiated()
+                || transaction.transactionType != value.transactionType()
+                || transaction.isMarketOrder != value.marketOrder()
+                || !Objects.equals(transaction.initiatingTraderType,
+                        value.initiatingTraderType())
+                || !Objects.equals(transaction.orderType, value.orderType())
+                || Double.compare(transaction.estimatedPrice, value.estimatedPrice()) != 0
+                || Double.compare(transaction.averagePrice, value.averagePrice()) != 0
+                || Double.compare(transaction.slippage, value.slippage()) != 0
+                || Double.compare(transaction.slippagePercentage,
+                        value.slippagePercentage()) != 0
+                || transaction.requestedVolume != value.requestedVolume()
+                || transaction.actualVolume != value.actualVolume()
+                || transaction.fullyFilled != value.fullyFilled()
+                || !Objects.equals(transaction.failureReason, value.failureReason())
+                || transaction.executionStartTime != value.executionStartTime()
+                || transaction.executionEndTime != value.executionEndTime()
+                || Double.compare(transaction.preTradePrice, value.preTradePrice()) != 0
+                || Double.compare(transaction.postTradePrice, value.postTradePrice()) != 0
+                || transaction.availableDepth != value.availableDepth()
+                || transaction.simulationTick != value.simulationTick()
+                || transaction.fillRecords.size() != value.fills().size()) {
+            return false;
+        }
+        for (int index = 0; index < value.fills().size(); index++) {
+            FillRecord actual = transaction.fillRecords.get(index);
+            CareerTransactionHistoryOwnerSnapshot.FillValue expected = value.fills().get(index);
+            if (Double.compare(actual.price, expected.price()) != 0
+                    || actual.volume != expected.volume()
+                    || !Objects.equals(actual.counterpartyType, expected.counterpartyType())
+                    || actual.timestamp != expected.timestamp()
+                    || actual.orderBookDepth != expected.orderBookDepth()) {
+                return false;
+            }
+        }
+        return true;
     }
 
     // === 市價單專用方法 ===
@@ -412,6 +631,11 @@ public class Transaction {
         return null;
     }
 
+    public String getRestoredBuyerId() { return restoredBuyerId; }
+    public String getRestoredSellerId() { return restoredSellerId; }
+    public String getRestoredBuyerAccountId() { return restoredBuyerAccountId; }
+    public String getRestoredSellerAccountId() { return restoredSellerAccountId; }
+
     public double getPrice() {
         return price;
     }
@@ -493,6 +717,45 @@ public class Transaction {
         return new ArrayList<>(fillRecords);
     }
 
+    /**
+     * Returns a detached value copy for the trusted Career transaction-history owner.
+     * The owner permit binds this exact transaction and its two embedded orders.
+     */
+    public CareerTransactionHistoryOwnerSnapshot.TransactionValue
+            copyCareerHistoryOwnerValue(
+                    CareerTransactionHistoryCapturePermit.TransactionCopyPermit permit) {
+        Objects.requireNonNull(permit, "permit");
+        CareerTransactionHistoryCapturePermit.ParticipantBindings participants =
+                permit.consumeFor(this, buyOrder, sellOrder);
+        List<CareerTransactionHistoryOwnerSnapshot.FillValue> fills = new ArrayList<>();
+        for (FillRecord fill : fillRecords) {
+            fills.add(new CareerTransactionHistoryOwnerSnapshot.FillValue(
+                    fill.getPrice(), fill.getVolume(), fill.getCounterpartyType(),
+                    fill.getTimestamp(), fill.getOrderBookDepth()));
+        }
+        return new CareerTransactionHistoryOwnerSnapshot.TransactionValue(
+                id, buyerName, sellerName, restoredBuyerId, restoredSellerId,
+                restoredBuyerAccountId, restoredSellerAccountId, price, volume, timestamp,
+                matchingMode, buyerInitiated, transactionType, isMarketOrder,
+                initiatingTraderType, orderType, estimatedPrice, averagePrice, slippage,
+                slippagePercentage, requestedVolume, actualVolume, fullyFilled, failureReason,
+                executionStartTime, executionEndTime, preTradePrice, postTradePrice,
+                availableDepth, simulationTick,
+                copyOrderValue(buyOrder, participants.buyer()),
+                copyOrderValue(sellOrder, participants.seller()), fills);
+    }
+
+    private static CareerTransactionHistoryOwnerSnapshot.OrderValue copyOrderValue(
+            Order order, CareerTransactionHistoryOwnerSnapshot.ParticipantReference participant) {
+        Trader trader = Objects.requireNonNull(order, "order").getTrader();
+        Objects.requireNonNull(trader, "order.trader");
+        return new CareerTransactionHistoryOwnerSnapshot.OrderValue(
+                order.getId(), order.getSide(), order.getOrderType(), order.getPrice(),
+                order.getOriginalVolume(), order.getVolume(), order.getTimestamp(),
+                order.getSequence(), order.getLogicalPlacementTick(), order.isSimulation(),
+                order.getStatus(), trader.getTraderType(), trader.getDisplayName(), participant);
+    }
+
     public double getPreTradePrice() {
         return preTradePrice;
     }
@@ -511,6 +774,23 @@ public class Transaction {
 
     public long getExecutionEndTime() {
         return executionEndTime;
+    }
+
+    /**
+     * Returns the logical simulation tick bound by StockMarketModel when the
+     * committed fill is published.  Legacy records may return {@code -1}.
+     */
+    public long getSimulationTick() {
+        return simulationTick;
+    }
+
+    /** Metadata seam; it never changes transaction semantics. */
+    public void bindSimulationTick(long tick) {
+        if (tick < 0) throw new IllegalArgumentException("simulation tick must not be negative");
+        if (simulationTick >= 0 && simulationTick != tick) {
+            throw new IllegalStateException("transaction simulation tick is already bound");
+        }
+        simulationTick = tick;
     }
 
     /**
@@ -564,5 +844,9 @@ public class Transaction {
                     matchingMode != null ? matchingMode : ""
             );
         }
+    }
+
+    private static String normalize(String value) {
+        return value == null || value.isBlank() ? null : value.strip();
     }
 }

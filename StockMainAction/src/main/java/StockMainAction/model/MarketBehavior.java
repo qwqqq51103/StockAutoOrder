@@ -9,6 +9,7 @@ import StockMainAction.model.strategy.OrderIntent;
 import StockMainAction.model.user.UserAccount;
 import java.util.List;
 import java.util.Random;
+import StockMainAction.model.random.DeterministicRandom;
 import StockMainAction.util.logging.MarketLogger;
 import StockMainAction.util.logging.LogicAudit;
 import java.io.PrintWriter;
@@ -19,18 +20,39 @@ import java.io.StringWriter;
  */
 public class MarketBehavior implements Trader {
 
+    enum MarketLogLevel {
+        DEBUG,
+        INFO,
+        WARN,
+        ERROR
+    }
+
     private final Random random;
     private String displayName = "做市商";
-    void setDisplayName(String name) { displayName = java.util.Objects.requireNonNull(name); }
+    private boolean displayNameBound;
+    void setDisplayName(String name) {
+        String requestedName = java.util.Objects.requireNonNull(name);
+        if (model != null && model.isCareerSession() && displayNameBound
+                && !displayName.equals(requestedName)) {
+            throw new IllegalStateException("Career market-maker identity is already bound");
+        }
+        displayName = requestedName;
+        displayNameBound = true;
+    }
     @Override public String getDisplayName() { return displayName; }
     private final java.time.Clock clock;
     private double marketTrend = 0.0;    // 市場趨勢，正值表示牛市，負值表示熊市
     private double longTermMeanPrice;    // 長期平均價格
     private int timeStep = 0;           // 時間步長，用於模擬時間因素
     private UserAccount account;
-    private StockMarketModel model;
+    private final StockMarketModel model;
     private final OrderBook orderBook;
-    private static final MarketLogger logger = MarketLogger.getInstance();
+    private final MarketBehaviorMarketLogger logger;
+    private int careerDecisionOwnerOrdinal;
+
+    private void markCareerDecisionCaptureInDoubt() {
+        if (model != null) model.markCareerNpcDecisionCaptureInDoubt();
+    }
 
     // 依現價掛單的百分比偏移量（負值＝低於現價掛買、正值＝高於現價掛賣）
     private double buyPriceOffsetRatio = -0.05; // 例：買單掛在現價 -5%
@@ -46,7 +68,76 @@ public class MarketBehavior implements Trader {
 
     // 需要在類的成員變量中添加
     private long lastOrderTime = 0; // 上次下單時間
+    private boolean hasPlacedOrder = false;
     private static final long ORDER_COOLDOWN_MS = 2000; // 下單冷卻時間，2秒
+
+    /** Routes this actor's diagnostics through its constructor-injected model owner. */
+    private final class MarketBehaviorMarketLogger {
+        private void debug(String message, String category) {
+            write(MarketLogLevel.DEBUG, message, category);
+        }
+
+        private void info(String message, String category) {
+            write(MarketLogLevel.INFO, message, category);
+        }
+
+        private void warn(String message, String category) {
+            write(MarketLogLevel.WARN, message, category);
+        }
+
+        private void error(String message, String category) {
+            write(MarketLogLevel.ERROR, message, category);
+        }
+
+        private void write(MarketLogLevel level, String message, String category) {
+            StockMarketModel owner = MarketBehavior.this.model;
+            if (owner == null) {
+                writeGeneralMarketLog(level, message, category);
+                return;
+            }
+            owner.recordMarketBehaviorMarketLog(
+                    MarketBehavior.this, level, message, category);
+        }
+    }
+
+    private static void writeGeneralMarketLog(
+            MarketLogLevel level,
+            String message,
+            String category) {
+        MarketLogger generalLogger = MarketLogger.getInstance();
+        switch (level) {
+            case DEBUG:
+                generalLogger.debug(message, category);
+                break;
+            case INFO:
+                generalLogger.info(message, category);
+                break;
+            case WARN:
+                generalLogger.warn(message, category);
+                break;
+            case ERROR:
+                generalLogger.error(message, category);
+                break;
+            default:
+                throw new IllegalArgumentException("Unsupported MarketBehavior log level");
+        }
+    }
+
+    /** Detached continuation state for the Phase 2F.2A capture seam. */
+    public record SnapshotState(
+            int timeStep,
+            double marketTrend,
+            double longTermMeanPrice,
+            long lastOrderAgeMillis,
+            long orderCooldownMillis) {
+        public SnapshotState {
+            if (timeStep < 0 || !Double.isFinite(marketTrend)
+                    || !Double.isFinite(longTermMeanPrice)
+                    || lastOrderAgeMillis < -1 || orderCooldownMillis <= 0) {
+                throw new IllegalArgumentException("invalid market behavior snapshot state");
+            }
+        }
+    }
 
     /**
      * 構造函數
@@ -57,7 +148,7 @@ public class MarketBehavior implements Trader {
      * @param model 引用 StockMarketModel 實例
      */
     public MarketBehavior(double initialPrice, double initialFunds, int initialStocks, StockMarketModel model, OrderBook orderBook) {
-        this(initialPrice, initialFunds, initialStocks, model, orderBook, new Random());
+        this(initialPrice, initialFunds, initialStocks, model, orderBook, new DeterministicRandom());
     }
 
     public MarketBehavior(double initialPrice, double initialFunds, int initialStocks,
@@ -73,6 +164,7 @@ public class MarketBehavior implements Trader {
         this.model = model;
         this.orderBook = orderBook;
         this.random = java.util.Objects.requireNonNull(random, "random");
+        this.logger = new MarketBehaviorMarketLogger();
 
         if (this.account != null) {
             logger.info("【市場行為】UserAccount 建立成功，初始資金: " + initialFunds
@@ -80,6 +172,92 @@ public class MarketBehavior implements Trader {
         } else {
             logger.error("【市場行為】UserAccount 建立失敗。", "MARKET_BEHAVIOR_INIT");
         }
+    }
+
+    final boolean isCareerDecisionOwnerBoundTo(StockMarketModel expectedModel,
+            java.time.Clock expectedClock, int expectedOrdinal) {
+        return model == expectedModel && clock == expectedClock
+                && careerDecisionOwnerOrdinal == expectedOrdinal;
+    }
+
+    final void bindCareerDecisionOwnerOrdinal(int ordinal) {
+        if (model == null || !model.isCareerSession() || ordinal < 1 || ordinal > 5
+                || careerDecisionOwnerOrdinal != 0) {
+            throw new IllegalStateException(
+                    "Career Market Maker decision owner slot cannot be bound");
+        }
+        careerDecisionOwnerOrdinal = ordinal;
+    }
+
+    final CareerMarketMakerDecisionOwnerSnapshot.DecisionState
+            captureCareerDecisionStateForOwner(
+                    StockMarketModel.CareerMarketMakerDecisionCapturePermit permit) {
+        java.util.Objects.requireNonNull(permit, "permit").consumeFor(this);
+        return careerDecisionStateForOwner();
+    }
+
+    final boolean matchesCareerDecisionStateForOwner(
+            CareerMarketMakerDecisionOwnerSnapshot.DecisionState expected) {
+        return careerDecisionStateForOwner().equals(
+                java.util.Objects.requireNonNull(expected, "expected"));
+    }
+
+    private CareerMarketMakerDecisionOwnerSnapshot.DecisionState careerDecisionStateForOwner() {
+        return new CareerMarketMakerDecisionOwnerSnapshot.DecisionState(
+                timeStep, marketTrend, longTermMeanPrice, hasPlacedOrder, lastOrderTime,
+                new CareerMarketMakerDecisionOwnerSnapshot.DecisionParameters(
+                        buyPriceOffsetRatio, sellPriceOffsetRatio, smaWeight,
+                        imbalanceWeight, momentumWeight, volumeWeight, bullishThreshold,
+                        bearishThreshold, ORDER_COOLDOWN_MS));
+    }
+
+    final void validateCareerDecisionStateForRestore(
+            CareerMarketMakerDecisionOwnerSnapshot.DecisionState restored,
+            long restoreClockMillis, int expectedTimeStep) {
+        java.util.Objects.requireNonNull(restored, "restored");
+        CareerMarketMakerDecisionOwnerSnapshot.DecisionParameters parameters =
+                restored.parameters();
+        if (model == null || !model.isCareerSession() || careerDecisionOwnerOrdinal < 1
+                || restored.timeStep() != expectedTimeStep
+                || !Double.isFinite(restored.marketTrend())
+                || !Double.isFinite(restored.longTermMeanPrice())
+                || restored.longTermMeanPrice() <= 0
+                || parameters.orderCooldownMillis() != ORDER_COOLDOWN_MS
+                || !Double.isFinite(parameters.buyPriceOffsetRatio())
+                || !Double.isFinite(parameters.sellPriceOffsetRatio())
+                || !Double.isFinite(parameters.smaWeight())
+                || !Double.isFinite(parameters.imbalanceWeight())
+                || !Double.isFinite(parameters.momentumWeight())
+                || !Double.isFinite(parameters.volumeWeight())
+                || !Double.isFinite(parameters.bullishThreshold())
+                || !Double.isFinite(parameters.bearishThreshold())
+                || (restored.hasPlacedOrder()
+                        && restored.lastOrderTimeMillis() > restoreClockMillis)) {
+            throw new IllegalArgumentException("invalid Career Market Maker decision state");
+        }
+    }
+
+    final void restoreCareerDecisionStateForOwner(
+            CareerMarketMakerDecisionOwnerSnapshot.DecisionState restored,
+            long restoreClockMillis) {
+        validateCareerDecisionStateForRestore(restored, restoreClockMillis,
+                restored.timeStep());
+        model.assertRestoreMutationAllowed();
+        CareerMarketMakerDecisionOwnerSnapshot.DecisionParameters parameters =
+                restored.parameters();
+        timeStep = restored.timeStep();
+        marketTrend = restored.marketTrend();
+        longTermMeanPrice = restored.longTermMeanPrice();
+        hasPlacedOrder = restored.hasPlacedOrder();
+        lastOrderTime = restored.lastOrderTimeMillis();
+        buyPriceOffsetRatio = parameters.buyPriceOffsetRatio();
+        sellPriceOffsetRatio = parameters.sellPriceOffsetRatio();
+        smaWeight = parameters.smaWeight();
+        imbalanceWeight = parameters.imbalanceWeight();
+        momentumWeight = parameters.momentumWeight();
+        volumeWeight = parameters.volumeWeight();
+        bullishThreshold = parameters.bullishThreshold();
+        bearishThreshold = parameters.bearishThreshold();
     }
 
     // ======== Trader 介面實作 ========
@@ -114,6 +292,19 @@ public class MarketBehavior implements Trader {
         }
     }
 
+    private void auditInfo(String tag, String message) {
+        StockMarketModel owner = model;
+        if (owner == null) {
+            LogicAudit.info(tag, message);
+            return;
+        }
+        owner.recordMarketBehaviorLogicAudit(this, tag, message);
+    }
+
+    boolean isBoundToModel(StockMarketModel candidate) {
+        return model == candidate;
+    }
+
     /**
      * 市場波動邏輯 - 修正版，避免重複下單問題
      *
@@ -123,10 +314,11 @@ public class MarketBehavior implements Trader {
      * @param recentVolume 最近成交量
      */
     public void marketFluctuation(Stock stock, OrderBook orderBook, double volatility, int recentVolume) {
+        assertCareerDecisionMutationAdmitted();
         try {
             timeStep++;
 
-            LogicAudit.info("MARKET_BEHAVIOR", String.format("start t=%d price=%.4f vol=%.4f recentVol=%d",
+            auditInfo("MARKET_BEHAVIOR", String.format("start t=%d price=%.4f vol=%.4f recentVol=%d",
                     timeStep, stock.getPrice(), volatility, recentVolume));
 
             logger.debug(String.format(
@@ -191,7 +383,7 @@ public class MarketBehavior implements Trader {
             ), "MARKET_BEHAVIOR");
 
             // === A. 技術面 ===
-            double sma = model.getMarketAnalyzer().calculateSMA();
+            double sma = model.calculateMarketSmaForActor();
             double smaScore = Double.isNaN(sma) ? 0
                     : (currentPrice - sma) / sma; // 正值 → 價格高於均線
 
@@ -217,7 +409,7 @@ public class MarketBehavior implements Trader {
             ), "MARKET_BEHAVIOR");
 
             // === D. 量能面 ===
-            double avgVol = model.getMarketAnalyzer().getRecentAverageVolume();
+            double avgVol = model.getRecentMarketAverageVolumeForActor();
             double volumeScore = (avgVol == 0) ? 0
                     : (recentVolume - avgVol) / avgVol; // 放大 >0、縮量 <0
 
@@ -367,18 +559,16 @@ public class MarketBehavior implements Trader {
                 boolean placed = false;
 
                 if (buyVolume > 0 && buyPrice > 0) {
-                    Order buyOrder = Order.createLimitBuyOrder(buyPrice, buyVolume, this);
                     executeIntent(orderBook, OrderIntent.limit(OrderSide.BUY,
-                            buyOrder.getVolume(), buyPrice, "market maker quote buy"));
+                            buyVolume, buyPrice, "market maker quote buy"));
                     placed = true;
                     logger.info(String.format("做市掛買：%d 股 @ %.2f (mid=%.2f, spread=%.3f%%)",
                             buyVolume, buyPrice, mid, spreadRatio * 100), "MARKET_BEHAVIOR_MM");
                 }
 
                 if (sellVolume > 0 && sellPrice > 0) {
-                    Order sellOrder = Order.createLimitSellOrder(sellPrice, sellVolume, this);
                     executeIntent(orderBook, OrderIntent.limit(OrderSide.SELL,
-                            sellOrder.getVolume(), sellPrice, "market maker quote sell"));
+                            sellVolume, sellPrice, "market maker quote sell"));
                     placed = true;
                     logger.info(String.format("做市掛賣：%d 股 @ %.2f (mid=%.2f, spread=%.3f%%)",
                             sellVolume, sellPrice, mid, spreadRatio * 100), "MARKET_BEHAVIOR_MM");
@@ -388,6 +578,7 @@ public class MarketBehavior implements Trader {
                     logger.debug("做市：因資金/持股限制，本步未下單", "MARKET_BEHAVIOR_MM");
                 } else {
                     lastOrderTime = currentTime;
+                    hasPlacedOrder = true;
                 }
             }
 
@@ -404,7 +595,7 @@ public class MarketBehavior implements Trader {
                         if (diff > replaceThreshold) {
                             boolean ok = orderBook.cancelOrder(ob.getId());
                             if (ok) {
-                                LogicAudit.info("MM_CANCEL", String.format("buy id=%s px=%.4f mid=%.4f diff=%.4f",
+                                auditInfo("MM_CANCEL", String.format("buy id=%s px=%.4f mid=%.4f diff=%.4f",
                                         ob.getId(), ob.getPrice(), mid, diff));
                             }
                         }
@@ -420,13 +611,14 @@ public class MarketBehavior implements Trader {
                         if (diff > replaceThreshold) {
                             boolean ok = orderBook.cancelOrder(os.getId());
                             if (ok) {
-                                LogicAudit.info("MM_CANCEL", String.format("sell id=%s px=%.4f mid=%.4f diff=%.4f",
+                                auditInfo("MM_CANCEL", String.format("sell id=%s px=%.4f mid=%.4f diff=%.4f",
                                         os.getId(), os.getPrice(), mid, diff));
                             }
                         }
                     }
                 }
             } catch (Exception ex) {
+                markCareerDecisionCaptureInDoubt();
                 logger.warn("做市撤單失敗：" + ex.getMessage(), "MARKET_BEHAVIOR_MM");
             }
 
@@ -457,6 +649,7 @@ public class MarketBehavior implements Trader {
                     timeStep
             ), "MARKET_BEHAVIOR");
         } catch (Exception e) {
+            markCareerDecisionCaptureInDoubt();
             logger.error(String.format(
                     "市場波動異常：%s",
                     e.getMessage()
@@ -468,6 +661,50 @@ public class MarketBehavior implements Trader {
             e.printStackTrace(pw);
             logger.error(sw.toString(), "MARKET_BEHAVIOR");
         }
+    }
+
+    /**
+     * Reads continuation state without exposing the live Clock or absolute
+     * last-order timestamp.  The model capture facade calls the overload with
+     * one shared clock sample so all relative ages in a snapshot share a
+     * single capture boundary.
+     */
+    public SnapshotState captureSnapshotState() {
+        return captureSnapshotState(clock.millis());
+    }
+
+    public SnapshotState captureSnapshotState(long captureClockMillis) {
+        long age = hasPlacedOrder
+                ? elapsedMillis(captureClockMillis, lastOrderTime) : -1L;
+        return new SnapshotState(timeStep, marketTrend, longTermMeanPrice,
+                age, ORDER_COOLDOWN_MS);
+    }
+
+    /** Restore-only continuation seam with clock-age re-anchoring. */
+    public void restoreSnapshotState(SnapshotState state, long restoreClockMillis) {
+        if (model != null) model.assertRestoreMutationAllowed();
+        if (state == null || state.orderCooldownMillis() != ORDER_COOLDOWN_MS
+                || state.timeStep() < 0 || !Double.isFinite(state.marketTrend())
+                || !Double.isFinite(state.longTermMeanPrice())
+                || state.lastOrderAgeMillis() < -1) {
+            throw new IllegalArgumentException("invalid market behavior continuation state");
+        }
+        timeStep = state.timeStep();
+        marketTrend = state.marketTrend();
+        longTermMeanPrice = state.longTermMeanPrice();
+        hasPlacedOrder = state.lastOrderAgeMillis() >= 0;
+        if (!hasPlacedOrder) {
+            lastOrderTime = 0L;
+        } else {
+            long age = state.lastOrderAgeMillis();
+            lastOrderTime = restoreClockMillis < age ? Long.MIN_VALUE : restoreClockMillis - age;
+        }
+    }
+
+    private static long elapsedMillis(long nowMillis, long previousMillis) {
+        if (nowMillis <= previousMillis) return 0L;
+        long elapsed = nowMillis - previousMillis;
+        return elapsed < 0L ? Long.MAX_VALUE : elapsed;
     }
 
     // ======== 下單功能函數 ========
@@ -497,8 +734,6 @@ public class MarketBehavior implements Trader {
                 return 0;
             }
 
-            // 使用工廠方法創建限價買單
-            Order buyOrder = Order.createLimitBuyOrder(orderPrice, orderVolume, this);
             executeIntent(orderBook, OrderIntent.limit(OrderSide.BUY,
                     orderVolume, orderPrice, "market behavior limit buy"));
 
@@ -509,6 +744,7 @@ public class MarketBehavior implements Trader {
 
             return orderVolume;
         } catch (Exception e) {
+            markCareerDecisionCaptureInDoubt();
             logger.error(String.format(
                     "限價買單異常：%s",
                     e.getMessage()
@@ -549,8 +785,6 @@ public class MarketBehavior implements Trader {
                 return 0;
             }
 
-            // 使用工廠方法創建限價賣單
-            Order sellOrder = Order.createLimitSellOrder(orderPrice, orderVolume, this);
             executeIntent(orderBook, OrderIntent.limit(OrderSide.SELL,
                     orderVolume, orderPrice, "market behavior limit sell"));
 
@@ -561,6 +795,7 @@ public class MarketBehavior implements Trader {
 
             return orderVolume;
         } catch (Exception e) {
+            markCareerDecisionCaptureInDoubt();
             logger.error(String.format(
                     "限價賣單異常：%s",
                     e.getMessage()
@@ -619,6 +854,7 @@ public class MarketBehavior implements Trader {
 
             return orderVolume;
         } catch (Exception e) {
+            markCareerDecisionCaptureInDoubt();
             logger.error(String.format(
                     "市價買單異常：%s",
                     e.getMessage()
@@ -674,6 +910,7 @@ public class MarketBehavior implements Trader {
 
             return orderVolume;
         } catch (Exception e) {
+            markCareerDecisionCaptureInDoubt();
             logger.error(String.format(
                     "市價賣單異常：%s",
                     e.getMessage()
@@ -738,6 +975,7 @@ public class MarketBehavior implements Trader {
                 return 0;
             }
         } catch (Exception e) {
+            markCareerDecisionCaptureInDoubt();
             logger.error(String.format(
                     "FOK買單異常：%s",
                     e.getMessage()
@@ -801,6 +1039,7 @@ public class MarketBehavior implements Trader {
                 return 0;
             }
         } catch (Exception e) {
+            markCareerDecisionCaptureInDoubt();
             logger.error(String.format(
                     "FOK賣單異常：%s",
                     e.getMessage()
@@ -865,6 +1104,7 @@ public class MarketBehavior implements Trader {
             ), "MARKET_BEHAVIOR_ANALYSIS");
             return impact;
         } catch (Exception e) {
+            markCareerDecisionCaptureInDoubt();
             logger.error(String.format(
                     "計算價格層級影響異常：%s",
                     e.getMessage()
@@ -927,6 +1167,7 @@ public class MarketBehavior implements Trader {
             ), "MARKET_BEHAVIOR_ANALYSIS");
             return imbalance;
         } catch (Exception e) {
+            markCareerDecisionCaptureInDoubt();
             logger.error(String.format(
                     "計算訂單不平衡異常：%s",
                     e.getMessage()
@@ -973,6 +1214,7 @@ public class MarketBehavior implements Trader {
             }
             return impact;
         } catch (Exception e) {
+            markCareerDecisionCaptureInDoubt();
             logger.error("計算大單影響異常：" + e.getMessage(), "MARKET_BEHAVIOR_ANALYSIS");
             return 0.0;
         }
@@ -1000,6 +1242,7 @@ public class MarketBehavior implements Trader {
 
             return finalVolume;
         } catch (Exception e) {
+            markCareerDecisionCaptureInDoubt();
             logger.error(String.format(
                     "計算訂單量異常：%s",
                     e.getMessage()
@@ -1032,6 +1275,7 @@ public class MarketBehavior implements Trader {
 
             return factor;
         } catch (Exception e) {
+            markCareerDecisionCaptureInDoubt();
             logger.error(String.format(
                     "計算時間波動因子異常：%s",
                     e.getMessage()
@@ -1058,10 +1302,19 @@ public class MarketBehavior implements Trader {
 
     // Setter，讓外部隨時可調
     public void setBuyPriceOffsetRatio(double ratio) {
+        assertCareerDecisionMutationAdmitted();
         this.buyPriceOffsetRatio = ratio;
     }
 
     public void setSellPriceOffsetRatio(double ratio) {
+        assertCareerDecisionMutationAdmitted();
         this.sellPriceOffsetRatio = ratio;
+    }
+
+    private void assertCareerDecisionMutationAdmitted() {
+        if (model != null && model.isCareerSession()) {
+            model.assertCareerOrderAdmissionAllowed(
+                    StockMarketModel.CareerOrderMutation.PROCESS_ORDERS, null, this);
+        }
     }
 }

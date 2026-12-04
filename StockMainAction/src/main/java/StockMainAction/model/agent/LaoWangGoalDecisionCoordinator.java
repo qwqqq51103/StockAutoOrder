@@ -7,6 +7,7 @@ import StockMainAction.model.strategy.TacticalAssessment;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.EnumMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
@@ -70,9 +71,22 @@ public final class LaoWangGoalDecisionCoordinator {
             CandidateFeasibility candidateFeasibility,
             TacticalAssessment tactical,
             RiskAssessment risk) {
+        return evaluate(context, beliefView, accountCandidate, candidateFeasibility,
+                tactical, risk, LaoWangPressurePolicy.ORDER_VOLUME_V1);
+    }
+
+    public synchronized Evaluation evaluate(
+            AgentRuntimeContext context,
+            BeliefView beliefView,
+            AgentGoalPolicy.GoalProposal accountCandidate,
+            CandidateFeasibility candidateFeasibility,
+            TacticalAssessment tactical,
+            RiskAssessment risk,
+            LaoWangPressurePolicy pressurePolicy) {
         Objects.requireNonNull(context, "context");
         Objects.requireNonNull(beliefView, "beliefView");
         Objects.requireNonNull(candidateFeasibility, "candidateFeasibility");
+        Objects.requireNonNull(pressurePolicy, "pressurePolicy");
         int tick = context.tick();
         if (lastEvaluation != null && lastEvaluatedTick == tick) {
             duplicateGoalEvaluationCount++;
@@ -92,7 +106,7 @@ public final class LaoWangGoalDecisionCoordinator {
         GoalType currentType = shadowGoal == null ? null : shadowGoal.goalType();
         GoalType candidateType = accountCandidate == null ? null : accountCandidate.goalType();
         GoalEvidenceAssessment assessment = interpreter.assess(
-                beliefView, candidateType, currentType, tick);
+                beliefView, candidateType, currentType, tick, pressurePolicy);
         GoalTacticalSignal tacticalSignal = LaoWangTacticalReconciliation.classify(
                 currentType == null ? candidateType : currentType, tactical, risk);
         boolean riskPause = riskPause(risk);
@@ -248,6 +262,244 @@ public final class LaoWangGoalDecisionCoordinator {
         lastEvaluatedTick = Math.max(-1, boundaryTick - 1);
     }
 
+    /**
+     * Restore-only continuation seam.  Aggregate evidence is reconstructed
+     * into the same bounded window; no interpreter or policy evaluation runs.
+     */
+    public synchronized void restoreContinuationState(
+            ShadowGoal restoredShadowGoal,
+            ShadowGoal restoredTerminalGoal,
+            GoalEvidenceState restoredEvidence,
+            int restoredNextGoalSequence) {
+        Objects.requireNonNull(restoredEvidence, "restoredEvidence");
+        if (!actorId.equals(restoredEvidence.actorId())
+                || restoredNextGoalSequence <= 0) {
+            throw new IllegalArgumentException("invalid Lao Wang coordinator state");
+        }
+        if (restoredShadowGoal != null
+                && (!actorId.equals(restoredShadowGoal.ownerAgentId())
+                || !symbol.equals(restoredShadowGoal.symbol()))) {
+            throw new IllegalArgumentException("restored Lao Wang shadow Goal identity mismatch");
+        }
+        if (restoredTerminalGoal != null
+                && (!actorId.equals(restoredTerminalGoal.ownerAgentId())
+                || !symbol.equals(restoredTerminalGoal.symbol()))) {
+            throw new IllegalArgumentException("restored Lao Wang terminal Goal identity mismatch");
+        }
+        reset();
+        shadowGoal = restoredShadowGoal;
+        lastTerminalGoal = restoredTerminalGoal;
+        lastDirectionCandidate = restoredShadowGoal != null ? restoredShadowGoal.goalType()
+                : restoredTerminalGoal != null ? restoredTerminalGoal.goalType()
+                : restoredEvidence.activeGoalType();
+        supportStreak = restoredEvidence.supportStreak();
+        contradictionStreak = restoredEvidence.contradictionStreak();
+        firstQualifyingTick = restoredEvidence.firstQualifyingTick();
+        lastQualifyingTick = restoredEvidence.lastQualifyingTick();
+        crossDirectionStabilizationCount = restoredEvidence.crossDirectionStabilizationCount();
+        conflictCount = restoredEvidence.conflictCount();
+        uncertaintyCount = restoredEvidence.uncertaintyCount();
+        lastEvaluatedTick = restoredEvidence.lastEvaluatedTick();
+        nextGoalSequence = restoredNextGoalSequence;
+        restoreWindow(restoredEvidence.supportCountWindow(),
+                restoredEvidence.contradictionCountWindow(), restoredEvidence.lastEvaluatedTick());
+        GoalType cooldownType = restoredEvidence.activeGoalType();
+        if (cooldownType != null && restoredEvidence.sameDirectionCooldownRemaining() > 0
+                && lastEvaluatedTick >= 0) {
+            sameDirectionCooldownUntil.put(cooldownType,
+                    Math.addExact(lastEvaluatedTick,
+                            restoredEvidence.sameDirectionCooldownRemaining()));
+        }
+        lastEvaluation = null;
+    }
+
+    /** Captures all private state owned by this coordinator without evaluating policy. */
+    public synchronized ContinuationState captureExactContinuationState() {
+        List<EvidenceWindowSample> samples = evidenceWindow.stream()
+                .map(sample -> new EvidenceWindowSample(
+                        sample.tick(), sample.support(), sample.contradiction()))
+                .toList();
+        return new ContinuationState(ContinuationState.CURRENT_VERSION, actorId, symbol,
+                shadowGoal, lastTerminalGoal, samples, sameDirectionCooldownUntil,
+                lastDirectionCandidate, supportStreak, contradictionStreak,
+                firstQualifyingTick, lastQualifyingTick, crossDirectionStabilizationCount,
+                conflictCount, uncertaintyCount, lastEvaluatedTick, nextGoalSequence,
+                duplicateGoalEvaluationCount, lastEvaluation);
+    }
+
+    /**
+     * Restores exact coordinator state only after validating the full detached
+     * value. Invalid input leaves this coordinator unchanged.
+     */
+    public synchronized void restoreExactContinuationState(ContinuationState restored) {
+        Objects.requireNonNull(restored, "restored");
+        validateExactContinuationState(restored);
+
+        Deque<WindowSample> validatedWindow = new ArrayDeque<>();
+        for (EvidenceWindowSample sample : restored.evidenceWindow()) {
+            validatedWindow.addLast(new WindowSample(
+                    sample.tick(), sample.support(), sample.contradiction()));
+        }
+        EnumMap<GoalType, Integer> validatedCooldowns = new EnumMap<>(GoalType.class);
+        validatedCooldowns.putAll(restored.sameDirectionCooldownUntil());
+
+        evidenceWindow.clear();
+        evidenceWindow.addAll(validatedWindow);
+        sameDirectionCooldownUntil.clear();
+        sameDirectionCooldownUntil.putAll(validatedCooldowns);
+        shadowGoal = restored.shadowGoal();
+        lastTerminalGoal = restored.lastTerminalGoal();
+        lastDirectionCandidate = restored.lastDirectionCandidate();
+        supportStreak = restored.supportStreak();
+        contradictionStreak = restored.contradictionStreak();
+        firstQualifyingTick = restored.firstQualifyingTick();
+        lastQualifyingTick = restored.lastQualifyingTick();
+        crossDirectionStabilizationCount = restored.crossDirectionStabilizationCount();
+        conflictCount = restored.conflictCount();
+        uncertaintyCount = restored.uncertaintyCount();
+        lastEvaluatedTick = restored.lastEvaluatedTick();
+        nextGoalSequence = restored.nextGoalSequence();
+        duplicateGoalEvaluationCount = restored.duplicateGoalEvaluationCount();
+        lastEvaluation = restored.lastEvaluation();
+    }
+
+    synchronized void validateExactContinuationState(ContinuationState restored) {
+        if (restored.version() != ContinuationState.CURRENT_VERSION
+                || !actorId.equals(restored.actorId())
+                || !symbol.equals(restored.symbol())
+                || restored.evidenceWindow().size() > EVIDENCE_WINDOW_TICKS
+                || restored.nextGoalSequence() <= 0
+                || restored.duplicateGoalEvaluationCount() < 0
+                || restored.lastEvaluatedTick() < -1
+                || restored.supportStreak() < 0
+                || restored.supportStreak() > EVIDENCE_WINDOW_TICKS
+                || restored.contradictionStreak() < 0
+                || restored.contradictionStreak() > EVIDENCE_WINDOW_TICKS
+                || restored.firstQualifyingTick() < -1
+                || restored.lastQualifyingTick() < -1
+                || restored.crossDirectionStabilizationCount() < 0
+                || restored.conflictCount() < 0
+                || restored.uncertaintyCount() < 0) {
+            throw new IllegalArgumentException("invalid Lao Wang exact coordinator state");
+        }
+        validateGoal(restored.shadowGoal(), false, restored.lastEvaluatedTick());
+        validateGoal(restored.lastTerminalGoal(), true, restored.lastEvaluatedTick());
+        int previousTick = -1;
+        for (EvidenceWindowSample sample : restored.evidenceWindow()) {
+            if (sample == null || sample.tick() <= previousTick
+                    || sample.tick() > restored.lastEvaluatedTick()) {
+                throw new IllegalArgumentException("invalid Lao Wang evidence window");
+            }
+            previousTick = sample.tick();
+        }
+        if (trailingStreak(restored.evidenceWindow(), true) != restored.supportStreak()
+                || trailingStreak(restored.evidenceWindow(), false)
+                != restored.contradictionStreak()) {
+            throw new IllegalArgumentException("Lao Wang evidence streak does not match its window");
+        }
+        if ((restored.firstQualifyingTick() < 0) != (restored.lastQualifyingTick() < 0)
+                || restored.firstQualifyingTick() >= 0
+                && (restored.firstQualifyingTick() > restored.lastQualifyingTick()
+                || restored.lastQualifyingTick() > restored.lastEvaluatedTick())) {
+            throw new IllegalArgumentException("invalid Lao Wang qualifying ticks");
+        }
+        if (restored.lastEvaluatedTick() < 0
+                && !restored.sameDirectionCooldownUntil().isEmpty()) {
+            throw new IllegalArgumentException("cooldown cannot predate coordinator evaluation");
+        }
+        for (Map.Entry<GoalType, Integer> entry : restored.sameDirectionCooldownUntil().entrySet()) {
+            if (entry.getKey() == null || entry.getValue() == null || entry.getValue() < 0) {
+                throw new IllegalArgumentException("invalid Lao Wang direction cooldown");
+            }
+        }
+        validateCachedEvaluation(restored);
+    }
+
+    private void validateGoal(ShadowGoal goal, boolean terminal, int lastEvaluatedTick) {
+        if (goal == null) return;
+        if (!actorId.equals(goal.ownerAgentId()) || !symbol.equals(goal.symbol())
+                || terminal && !goal.state().terminal()
+                || goal.updatedTick() > (long) lastEvaluatedTick + 1L
+                || goal.lastMeaningfulSettledProgressTick() > goal.updatedTick()
+                || goal.pausedSinceTick() > goal.updatedTick()) {
+            throw new IllegalArgumentException("invalid Lao Wang Goal continuation identity or clock");
+        }
+    }
+
+    private void validateCachedEvaluation(ContinuationState restored) {
+        Evaluation evaluation = restored.lastEvaluation();
+        if (evaluation == null) return;
+        GoalDecision decision = evaluation.decision();
+        GoalEvidenceState evidence = evaluation.evidenceState();
+        if (restored.lastEvaluatedTick() < 0
+                || decision.tick() != restored.lastEvaluatedTick()
+                || decision.assessment().tick() != decision.tick()
+                || !Objects.equals(decision.candidateGoalType(),
+                        decision.assessment().candidateGoalType())
+                || !Objects.equals(decision.currentGoalType(),
+                        decision.assessment().currentGoalType())
+                || !actorId.equals(evidence.actorId())
+                || evidence.lastEvaluatedTick() != restored.lastEvaluatedTick()
+                || !decision.evidenceState().equals(evidence)
+                || !Objects.equals(decision.shadowGoalId(),
+                        restored.shadowGoal() == null ? null : restored.shadowGoal().goalId())
+                || !Objects.equals(evaluation.shadowGoal(), restored.shadowGoal())
+                || !Objects.equals(evaluation.lastTerminalGoal(), restored.lastTerminalGoal())
+                || !evidence.equals(expectedEvidenceState(restored, decision))) {
+            throw new IllegalArgumentException("inconsistent Lao Wang cached evaluation");
+        }
+    }
+
+    private GoalEvidenceState expectedEvidenceState(
+            ContinuationState restored, GoalDecision decision) {
+        ShadowGoal goal = restored.shadowGoal();
+        int progressTick = goal == null ? -1 : goal.lastMeaningfulSettledProgressTick();
+        int noProgress = progressTick < 0 ? 0
+                : Math.max(0, restored.lastEvaluatedTick() - progressTick);
+        GoalType direction = goal == null ? null : goal.goalType();
+        return new GoalEvidenceState(actorId, direction,
+                goal == null ? ShadowGoalState.ACTIVE : goal.state(),
+                restored.supportStreak(), countWindow(restored.evidenceWindow(), true),
+                restored.contradictionStreak(), countWindow(restored.evidenceWindow(), false),
+                restored.firstQualifyingTick(), restored.lastQualifyingTick(),
+                progressTick, noProgress, restored.crossDirectionStabilizationCount(),
+                restored.conflictCount(), restored.uncertaintyCount(),
+                cooldownRemaining(restored.sameDirectionCooldownUntil(), direction,
+                        restored.lastEvaluatedTick()),
+                decision.operation(), decision.reason(), restored.lastEvaluatedTick());
+    }
+
+    private static int trailingStreak(List<EvidenceWindowSample> samples, boolean support) {
+        int count = 0;
+        for (int index = samples.size() - 1; index >= 0; index--) {
+            EvidenceWindowSample sample = samples.get(index);
+            boolean value = support ? sample.support() : sample.contradiction();
+            if (!value) break;
+            count++;
+        }
+        return count;
+    }
+
+    private static int countWindow(List<EvidenceWindowSample> samples, boolean support) {
+        return (int) samples.stream().filter(sample ->
+                support ? sample.support() : sample.contradiction()).count();
+    }
+
+    private static int cooldownRemaining(
+            Map<GoalType, Integer> cooldowns, GoalType type, int tick) {
+        return type == null ? 0 : Math.max(0, cooldowns.getOrDefault(type, -1) - tick);
+    }
+
+    private void restoreWindow(int supportCount, int contradictionCount, int tick) {
+        int size = Math.max(supportCount, contradictionCount);
+        int start = Math.max(0, tick - Math.max(0, size - 1));
+        for (int index = 0; index < size; index++) {
+            boolean support = index >= size - supportCount;
+            boolean contradiction = index >= size - contradictionCount;
+            evidenceWindow.addLast(new WindowSample(start + index, support, contradiction));
+        }
+    }
+
     public synchronized ShadowGoal currentShadowGoal() { return shadowGoal; }
     public synchronized ShadowGoal lastTerminalGoal() { return lastTerminalGoal; }
     public synchronized long duplicateGoalEvaluationCount() { return duplicateGoalEvaluationCount; }
@@ -393,6 +645,41 @@ public final class LaoWangGoalDecisionCoordinator {
     }
 
     private record WindowSample(int tick, boolean support, boolean contradiction) { }
+
+    public record EvidenceWindowSample(int tick, boolean support, boolean contradiction) { }
+
+    public record ContinuationState(
+            int version,
+            String actorId,
+            String symbol,
+            ShadowGoal shadowGoal,
+            ShadowGoal lastTerminalGoal,
+            List<EvidenceWindowSample> evidenceWindow,
+            Map<GoalType, Integer> sameDirectionCooldownUntil,
+            GoalType lastDirectionCandidate,
+            int supportStreak,
+            int contradictionStreak,
+            int firstQualifyingTick,
+            int lastQualifyingTick,
+            int crossDirectionStabilizationCount,
+            int conflictCount,
+            int uncertaintyCount,
+            int lastEvaluatedTick,
+            int nextGoalSequence,
+            long duplicateGoalEvaluationCount,
+            Evaluation lastEvaluation) {
+        public static final int CURRENT_VERSION = 1;
+
+        public ContinuationState {
+            actorId = requireNonBlank(actorId, "actorId");
+            symbol = requireNonBlank(symbol, "symbol");
+            evidenceWindow = List.copyOf(Objects.requireNonNull(evidenceWindow, "evidenceWindow"));
+            EnumMap<GoalType, Integer> cooldownCopy = new EnumMap<>(GoalType.class);
+            cooldownCopy.putAll(Objects.requireNonNull(
+                    sameDirectionCooldownUntil, "sameDirectionCooldownUntil"));
+            sameDirectionCooldownUntil = Map.copyOf(cooldownCopy);
+        }
+    }
 
     public enum CandidateFeasibility {
         ELIGIBLE,

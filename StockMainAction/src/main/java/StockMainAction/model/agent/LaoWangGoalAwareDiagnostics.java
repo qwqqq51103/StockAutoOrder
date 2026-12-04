@@ -105,6 +105,14 @@ final class LaoWangGoalAwareDiagnostics {
         lastTerminalGoal = null;
     }
 
+    /** Restore-only continuation counter; diagnostics remain non-authoritative. */
+    synchronized void restoreEvaluationCount(long restoredEvaluationCount) {
+        if (restoredEvaluationCount < 0) {
+            throw new IllegalArgumentException("evaluation count must not be negative");
+        }
+        evaluationCount = restoredEvaluationCount;
+    }
+
     synchronized void recordTacticalEvaluation(int tick) {
         if (lastTacticalTick == tick) duplicateTacticalEvaluationCount++;
         else tacticalEvaluationCount++;

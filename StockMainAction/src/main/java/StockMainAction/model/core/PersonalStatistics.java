@@ -3,6 +3,7 @@
 package StockMainAction.model.core;
 
 import StockMainAction.model.PersonalAI;
+import StockMainAction.model.account.PlayerAccountFacts;
 import StockMainAction.model.user.UserAccount;
 import StockMainAction.util.logging.MarketLogger;
 import java.time.LocalDate;
@@ -13,6 +14,8 @@ import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
 import java.util.Queue;
+import java.util.Objects;
+import java.util.function.Supplier;
 
 /**
  * 個人交易統計數據模型
@@ -20,6 +23,11 @@ import java.util.Queue;
 public class PersonalStatistics {
 
     private static final int MAX_TRADE_HISTORY = 10_000;
+    private static final int CAREER_DIAGNOSTIC_CAPACITY = 256;
+
+    private static final class GeneralLoggerHolder {
+        private static final MarketLogger INSTANCE = MarketLogger.getInstance();
+    }
 
     /**
      * 統計時間段枚舉
@@ -99,6 +107,7 @@ public class PersonalStatistics {
     // 🔄 修正：添加多種方式獲取平均成本價
     private UserAccount userAccount; // 引用真實的用戶帳戶
     private PersonalAI personalAI;   // 引用個人AI（備用獲取方式）
+    private final Supplier<PlayerAccountFacts> playerAccountFactsSupplier;
     private double initialCash; // 初始資金（用於計算總回報率）
     private double currentStockPrice = 0.0; // 當前股價
 
@@ -129,7 +138,9 @@ public class PersonalStatistics {
     // 交易記錄
     private final Deque<TradeRecord> tradeHistory = new ArrayDeque<>();
 
-    private static final MarketLogger logger = MarketLogger.getInstance();
+    private final Object careerDiagnosticLock = new Object();
+    private final Deque<String> careerDiagnosticCodes = new ArrayDeque<>();
+    private boolean careerDiagnosticsComplete = true;
 
     private double highWaterMark = 0.0;
     private final Clock clock;
@@ -146,17 +157,51 @@ public class PersonalStatistics {
     }
 
     public PersonalStatistics(UserAccount userAccount, PersonalAI personalAI, double initialCash, Clock clock) {
+        this(userAccount, personalAI, null, initialCash, clock);
+    }
+
+    private PersonalStatistics(UserAccount userAccount, PersonalAI personalAI,
+            Supplier<PlayerAccountFacts> playerAccountFactsSupplier,
+            double initialCash, Clock clock) {
         this.userAccount = userAccount;
         this.personalAI = personalAI;
+        this.playerAccountFactsSupplier = playerAccountFactsSupplier;
         this.initialCash = initialCash;
         this.highWaterMark = initialCash;
         this.clock = java.util.Objects.requireNonNull(clock, "clock");
+    }
+
+    /** Creates statistics backed only by detached, current-player account facts. */
+    public static PersonalStatistics fromPlayerAccountFacts(
+            Supplier<PlayerAccountFacts> playerAccountFactsSupplier, double initialCash) {
+        return fromPlayerAccountFacts(
+                playerAccountFactsSupplier, initialCash, Clock.systemDefaultZone());
+    }
+
+    public static PersonalStatistics fromPlayerAccountFacts(
+            Supplier<PlayerAccountFacts> playerAccountFactsSupplier,
+            double initialCash, Clock clock) {
+        return new PersonalStatistics(null, null,
+                Objects.requireNonNull(playerAccountFactsSupplier, "playerAccountFactsSupplier"),
+                initialCash, clock);
     }
 
     /**
      * 🔄 安全獲取平均成本價的方法
      */
     private double getAverageCostPriceSafely() {
+        try {
+            if (playerAccountFactsSupplier != null) {
+                double currentAverageCost = playerAccountFactsSupplier.get().averageCostPrice();
+                if (currentAverageCost > 0) {
+                    return currentAverageCost;
+                }
+            }
+        } catch (Exception e) {
+            logWarning("獲取玩家平均成本價快照失敗：" + e.getMessage(),
+                    "PLAYER_FACTS_AVERAGE_COST_UNAVAILABLE");
+        }
+
         try {
             // 方法1：嘗試從PersonalAI獲取
             if (personalAI != null) {
@@ -166,7 +211,8 @@ public class PersonalStatistics {
                 }
             }
         } catch (Exception e) {
-            logger.warn("從 PersonalAI 獲取平均成本價失敗：" + e.getMessage(), "PERSONAL_STATS");
+            logWarning("從 PersonalAI 獲取平均成本價失敗：" + e.getMessage(),
+                    "PERSONAL_AI_AVERAGE_COST_UNAVAILABLE");
         }
 
         try {
@@ -201,11 +247,14 @@ public class PersonalStatistics {
      */
     private int getCurrentHoldingsSafely() {
         try {
+            if (playerAccountFactsSupplier != null) {
+                return playerAccountFactsSupplier.get().account().availableStocks();
+            }
             if (userAccount != null) {
                 return userAccount.getStockInventory();
             }
         } catch (Exception e) {
-            logger.warn("獲取持股數量失敗：" + e.getMessage(), "PERSONAL_STATS");
+            logWarning("獲取持股數量失敗：" + e.getMessage(), "PLAYER_HOLDINGS_UNAVAILABLE");
         }
         return 0;
     }
@@ -215,13 +264,40 @@ public class PersonalStatistics {
      */
     private double getCurrentCashSafely() {
         try {
+            if (playerAccountFactsSupplier != null) {
+                return playerAccountFactsSupplier.get().account().availableCashCents() / 100.0;
+            }
             if (userAccount != null) {
                 return userAccount.getAvailableFunds();
             }
         } catch (Exception e) {
-            logger.warn("獲取現金餘額失敗：" + e.getMessage(), "PERSONAL_STATS");
+            logWarning("獲取現金餘額失敗：" + e.getMessage(), "PLAYER_CASH_UNAVAILABLE");
         }
         return 0.0;
+    }
+
+    private void logWarning(String generalMessage, String careerDiagnosticCode) {
+        if (playerAccountFactsSupplier == null) {
+            GeneralLoggerHolder.INSTANCE.warn(generalMessage, "PERSONAL_STATS");
+            return;
+        }
+        appendCareerDiagnostic(careerDiagnosticCode);
+    }
+
+    private void appendCareerDiagnostic(String diagnosticCode) {
+        synchronized (careerDiagnosticLock) {
+            if (diagnosticCode == null || diagnosticCode.isBlank()
+                    || diagnosticCode.length() > 64
+                    || careerDiagnosticCodes.size() >= CAREER_DIAGNOSTIC_CAPACITY) {
+                careerDiagnosticsComplete = false;
+                return;
+            }
+            try {
+                careerDiagnosticCodes.addLast(diagnosticCode);
+            } catch (RuntimeException ignored) {
+                careerDiagnosticsComplete = false;
+            }
+        }
     }
 
     /**
@@ -332,7 +408,8 @@ public class PersonalStatistics {
             }
 
         } catch (Exception e) {
-            logger.warn("更新投資組合價值失敗：" + e.getMessage(), "PERSONAL_STATS");
+            logWarning("更新投資組合價值失敗：" + e.getMessage(),
+                    "PORTFOLIO_VALUE_UPDATE_FAILED");
         }
     }
 
@@ -466,7 +543,8 @@ public class PersonalStatistics {
                 }
             }
         } catch (Exception e) {
-            logger.warn("計算未實現損益失敗：" + e.getMessage(), "PERSONAL_STATS");
+            logWarning("計算未實現損益失敗：" + e.getMessage(),
+                    "UNREALIZED_PROFIT_LOSS_FAILED");
         }
         return 0.0;
     }
@@ -479,7 +557,7 @@ public class PersonalStatistics {
             double unrealizedProfitLoss = getUnrealizedProfitLoss();
             return totalRealizedProfitLoss + unrealizedProfitLoss;
         } catch (Exception e) {
-            logger.warn("計算總損益失敗：" + e.getMessage(), "PERSONAL_STATS");
+            logWarning("計算總損益失敗：" + e.getMessage(), "TOTAL_PROFIT_LOSS_FAILED");
             return totalRealizedProfitLoss;
         }
     }
@@ -493,7 +571,8 @@ public class PersonalStatistics {
             int currentHoldings = getCurrentHoldingsSafely();
             return currentCash + (currentHoldings * currentStockPrice);
         } catch (Exception e) {
-            logger.warn("計算投資組合價值失敗：" + e.getMessage(), "PERSONAL_STATS");
+            logWarning("計算投資組合價值失敗：" + e.getMessage(),
+                    "PORTFOLIO_VALUE_CALCULATION_FAILED");
             return initialCash;
         }
     }
@@ -508,7 +587,7 @@ public class PersonalStatistics {
                 return ((currentValue - initialCash) / initialCash) * 100;
             }
         } catch (Exception e) {
-            logger.warn("計算回報率失敗：" + e.getMessage(), "PERSONAL_STATS");
+            logWarning("計算回報率失敗：" + e.getMessage(), "RETURN_RATE_FAILED");
         }
         return 0.0;
     }

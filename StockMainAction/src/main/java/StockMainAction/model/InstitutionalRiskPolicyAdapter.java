@@ -26,7 +26,26 @@ public class InstitutionalRiskPolicyAdapter implements AgentRiskPolicy {
             TacticalAssessment tacticalAssessment) {
         Objects.requireNonNull(context, "context");
         Objects.requireNonNull(goal, "goal");
-        InstitutionalDecision decision = tacticalAdapter.decisionFor(context.tick());
+        return assessDecision(context, tacticalAdapter.decisionFor(context.tick()));
+    }
+
+    /**
+     * Read-only risk projection for an already evaluated institutional
+     * decision.  This is used by the Black Shark shadow path so it can reuse
+     * the existing InstitutionalRiskPolicyAdapter without evaluating the
+     * tactical source a second time or manufacturing an AgentGoal.
+     */
+    public RiskAssessment assess(
+            AgentRuntimeContext context,
+            TacticalAssessment tacticalAssessment,
+            InstitutionalDecision decision) {
+        Objects.requireNonNull(context, "context");
+        Objects.requireNonNull(tacticalAssessment, "tacticalAssessment");
+        return assessDecision(context, decision);
+    }
+
+    private RiskAssessment assessDecision(
+            AgentRuntimeContext context, InstitutionalDecision decision) {
         double price = context.marketSnapshot().price();
         if (!Double.isFinite(price) || price <= 0.0) {
             return assessment(RiskAssessment.Cause.INVALID_MARKET, true,

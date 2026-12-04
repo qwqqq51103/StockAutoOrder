@@ -1,5 +1,7 @@
 package StockMainAction.model.agent;
 
+import StockMainAction.model.CareerKevinCadenceSupportOwnerSnapshot;
+import StockMainAction.model.RestoreMutationGuard;
 import StockMainAction.model.account.AccountSnapshot;
 import StockMainAction.model.agent.policy.KevinTacticalPolicyAdapter;
 import StockMainAction.model.bot.BotDecision;
@@ -31,6 +33,7 @@ public final class KevinRuntimeSupport
     private final KevinTacticalPolicyAdapter tacticalPolicy;
     private final LegacyBotDecisionTacticalAdapter tacticalAdapter =
             new LegacyBotDecisionTacticalAdapter();
+    private final RestoreMutationGuard restoreMutationGuard = new RestoreMutationGuard();
     private boolean aggressiveOpportunity;
 
     private ExecutionProposal lastCadenceProposal;
@@ -50,6 +53,10 @@ public final class KevinRuntimeSupport
             KevinTacticalPolicyAdapter tacticalPolicy) {
         this.cadencePolicy = java.util.Objects.requireNonNull(cadencePolicy, "cadencePolicy");
         this.tacticalPolicy = tacticalPolicy;
+    }
+
+    public void bindCareerOwnerRestoreMutationGuard(Runnable ownerGuard) {
+        restoreMutationGuard.bind(ownerGuard);
     }
 
     @Override
@@ -291,6 +298,74 @@ public final class KevinRuntimeSupport
     public synchronized KevinCadenceProfile cadenceProfile() {
         return cadencePolicy.profile();
     }
+
+    synchronized CareerCaptureState captureCareerKevinCadenceSupportState() {
+        CareerKevinCadenceSupportOwnerSnapshot.ProposalState proposal =
+                copyProposal(lastCadenceProposal);
+        CareerKevinCadenceSupportOwnerSnapshot.EvaluationState gate = copyEvaluation(
+                lastCadenceGate);
+        return new CareerCaptureState(cadencePolicy.captureCareerKevinCadencePolicyState(),
+                new CareerKevinCadenceSupportOwnerSnapshot.SupportState(
+                        aggressiveOpportunity, proposal, gate, lastCadenceProposalTick));
+    }
+
+    synchronized void restoreCareerKevinCadenceSupportState(
+            CareerKevinCadenceSupportOwnerSnapshot.CadencePolicyState cadenceState,
+            CareerKevinCadenceSupportOwnerSnapshot.SupportState supportState) {
+        restoreMutationGuard.assertAllowed();
+        cadencePolicy.restoreCareerCadencePolicyState(cadenceState);
+        aggressiveOpportunity = supportState.aggressiveOpportunity();
+        lastCadenceProposal = restoreProposal(supportState.lastCadenceProposal());
+        lastCadenceGate = restoreEvaluation(supportState.lastCadenceGate());
+        lastCadenceProposalTick = supportState.lastCadenceProposalTick();
+    }
+
+    private static ExecutionProposal restoreProposal(
+            CareerKevinCadenceSupportOwnerSnapshot.ProposalState restored) {
+        if (restored == null) return null;
+        java.util.List<StockMainAction.model.strategy.OrderIntent> intents = restored.intents()
+                .stream().map(intent -> new StockMainAction.model.strategy.OrderIntent(
+                        intent.side(), intent.type(), intent.quantity(), intent.price(),
+                        intent.reason())).toList();
+        return new ExecutionProposal(intents, restored.disposition(), restored.reason(),
+                restored.sourceAction(), restored.urgency(), restored.style(),
+                restored.reasonCode());
+    }
+
+    private static KevinCadencePolicy.Evaluation restoreEvaluation(
+            CareerKevinCadenceSupportOwnerSnapshot.EvaluationState restored) {
+        return restored == null ? null : new KevinCadencePolicy.Evaluation(
+                restored.gate(), restored.sourceAllowed(), restored.riskOwned(), restored.tick(),
+                restored.goalId(), restored.recheckNotBeforeTick(),
+                restored.tradeCooldownUntilTick(), restored.rejectionBackoffUntilTick(),
+                restored.fingerprintClass(), restored.fingerprintHash(), restored.reasonCode());
+    }
+
+    private static CareerKevinCadenceSupportOwnerSnapshot.ProposalState copyProposal(
+            ExecutionProposal value) {
+        if (value == null) return null;
+        return new CareerKevinCadenceSupportOwnerSnapshot.ProposalState(
+                value.intents().stream().map(intent ->
+                        new CareerKevinCadenceSupportOwnerSnapshot.OrderIntentState(
+                                intent.side(), intent.type(), intent.quantity(), intent.price(),
+                                intent.reason())).toList(),
+                value.disposition(), value.reason(), value.sourceAction(), value.urgency(),
+                value.style(), value.reasonCode());
+    }
+
+    private static CareerKevinCadenceSupportOwnerSnapshot.EvaluationState copyEvaluation(
+            KevinCadencePolicy.Evaluation value) {
+        if (value == null) return null;
+        return new CareerKevinCadenceSupportOwnerSnapshot.EvaluationState(
+                value.gate(), value.sourceAllowed(), value.riskOwned(), value.tick(),
+                value.goalId(), value.recheckNotBeforeTick(), value.tradeCooldownUntilTick(),
+                value.rejectionBackoffUntilTick(), value.fingerprintClass(),
+                value.fingerprintHash(), value.reasonCode());
+    }
+
+    record CareerCaptureState(
+            CareerKevinCadenceSupportOwnerSnapshot.CadencePolicyState cadencePolicyState,
+            CareerKevinCadenceSupportOwnerSnapshot.SupportState supportState) { }
 
     public synchronized KevinGoalDiagnosticsSnapshot diagnosticsSnapshot(int goalHistorySize) {
         return diagnostics.snapshot(goalHistorySize);

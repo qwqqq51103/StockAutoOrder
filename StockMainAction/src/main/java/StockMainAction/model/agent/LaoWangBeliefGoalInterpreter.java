@@ -23,13 +23,25 @@ public final class LaoWangBeliefGoalInterpreter {
 
     public GoalEvidenceAssessment assess(
             BeliefView view, GoalType candidateGoalType, GoalType currentGoalType, int tick) {
+        return assess(view, candidateGoalType, currentGoalType, tick,
+                LaoWangPressurePolicy.ORDER_VOLUME_V1);
+    }
+
+    public GoalEvidenceAssessment assess(
+            BeliefView view, GoalType candidateGoalType, GoalType currentGoalType, int tick,
+            LaoWangPressurePolicy pressurePolicy) {
         Objects.requireNonNull(view, "view");
+        Objects.requireNonNull(pressurePolicy, "pressurePolicy");
         if (tick < 0) throw new IllegalArgumentException("tick must not be negative");
 
         BeliefSnapshot genuine = find(view, LaoWangBeliefVocabulary.BREAKOUT_GENUINE);
         BeliefSnapshot exhausted = find(view, LaoWangBeliefVocabulary.BREAKOUT_EXHAUSTED);
-        BeliefSnapshot buying = find(view, LaoWangBeliefVocabulary.BUYING_PRESSURE_STRENGTHENING);
-        BeliefSnapshot selling = find(view, LaoWangBeliefVocabulary.SELLING_PRESSURE_STRENGTHENING);
+        BeliefSnapshot buying = find(view, pressurePolicy == LaoWangPressurePolicy.PRICE_LEVEL_DEPTH_V2
+                ? LaoWangBeliefVocabulary.BID_DEPTH_DOMINANT_V2
+                : LaoWangBeliefVocabulary.BUYING_PRESSURE_STRENGTHENING);
+        BeliefSnapshot selling = find(view, pressurePolicy == LaoWangPressurePolicy.PRICE_LEVEL_DEPTH_V2
+                ? LaoWangBeliefVocabulary.ASK_DEPTH_DOMINANT_V2
+                : LaoWangBeliefVocabulary.SELLING_PRESSURE_STRENGTHENING);
         BeliefSnapshot liquidity = find(view, LaoWangBeliefVocabulary.LIQUIDITY_TIGHTENING);
 
         GoalConflictState conflict = conflictOf(genuine, exhausted);

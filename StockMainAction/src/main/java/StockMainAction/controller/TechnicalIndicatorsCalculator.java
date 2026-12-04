@@ -43,6 +43,172 @@ public class TechnicalIndicatorsCalculator {
         this.lowHistory = new DoubleRingBuffer(MAX_HISTORY_SIZE);
     }
 
+    /** Captures the bounded derived-indicator memory without recalculating it. */
+    public synchronized State captureState() {
+        return new State(
+                priceHistory.toList(), highHistory.toList(), lowHistory.toList(),
+                macdShortPeriod, macdLongPeriod, macdSignalPeriod, validPriceSamples,
+                shortEmaSeedSum, longEmaSeedSum, shortEma, longEma, macdSamples,
+                signalEmaSeedSum, macdLine, signalLine, bollingerPeriod,
+                bollingerStdDevMultiplier, kdjPeriod, kPeriod, dPeriod);
+    }
+
+    /** Restore-only continuation seam; it does not consume a price sample. */
+    public synchronized void restoreState(State state) {
+        validateStateForRestore(state);
+        priceHistory.restore(state.priceHistory());
+        highHistory.restore(state.highHistory());
+        lowHistory.restore(state.lowHistory());
+        validPriceSamples = state.validPriceSamples();
+        shortEmaSeedSum = state.shortEmaSeedSum();
+        longEmaSeedSum = state.longEmaSeedSum();
+        shortEma = state.shortEma();
+        longEma = state.longEma();
+        macdSamples = state.macdSamples();
+        signalEmaSeedSum = state.signalEmaSeedSum();
+        macdLine = state.macdLine();
+        signalLine = state.signalLine();
+    }
+
+    /** Checks a detached indicator state against this target without changing it. */
+    public synchronized void validateStateForRestore(State state) {
+        if (state == null || state.macdShortPeriod() != macdShortPeriod
+                || state.macdLongPeriod() != macdLongPeriod
+                || state.macdSignalPeriod() != macdSignalPeriod
+                || state.bollingerPeriod() != bollingerPeriod
+                || Double.compare(state.bollingerStdDevMultiplier(),
+                        bollingerStdDevMultiplier) != 0
+                || state.kdjPeriod() != kdjPeriod || state.kPeriod() != kPeriod
+                || state.dPeriod() != dPeriod) {
+            throw new IllegalArgumentException("technical indicator configuration does not match");
+        }
+        if (state.priceHistory().size() > MAX_HISTORY_SIZE
+                || state.highHistory().size() > MAX_HISTORY_SIZE
+                || state.lowHistory().size() > MAX_HISTORY_SIZE
+                || state.priceHistory().size() != state.highHistory().size()
+                || state.priceHistory().size() != state.lowHistory().size()
+                || state.validPriceSamples() < 0 || state.macdSamples() < 0) {
+            throw new IllegalArgumentException("invalid technical indicator history");
+        }
+        long expectedHistorySize = Math.min(state.validPriceSamples(), MAX_HISTORY_SIZE);
+        long expectedMacdSamples = Math.max(0L,
+                state.validPriceSamples() - state.macdLongPeriod() + 1L);
+        if (state.priceHistory().size() != expectedHistorySize
+                || expectedMacdSamples > Integer.MAX_VALUE
+                || state.macdSamples() != expectedMacdSamples) {
+            throw new IllegalArgumentException("technical indicator sample counts are inconsistent");
+        }
+        validatePositiveFinite(state.priceHistory(), "price history");
+        validatePositiveFinite(state.highHistory(), "high history");
+        validatePositiveFinite(state.lowHistory(), "low history");
+        for (int index = 0; index < state.priceHistory().size(); index++) {
+            double price = state.priceHistory().get(index);
+            double high = state.highHistory().get(index);
+            double low = state.lowHistory().get(index);
+            if (high < low || price < low || price > high) {
+                throw new IllegalArgumentException("technical indicator OHLC history is invalid");
+            }
+        }
+        if (!Double.isFinite(state.shortEmaSeedSum()) || !Double.isFinite(state.longEmaSeedSum())
+                || !Double.isFinite(state.signalEmaSeedSum())
+                || !validNaN(state.shortEma()) || !validNaN(state.longEma())
+                || !validNaN(state.macdLine()) || !validNaN(state.signalLine())) {
+            throw new IllegalArgumentException("invalid technical indicator state");
+        }
+        boolean shortReady = state.validPriceSamples() >= state.macdShortPeriod();
+        boolean longReady = state.validPriceSamples() >= state.macdLongPeriod();
+        boolean signalReady = state.macdSamples() >= state.macdSignalPeriod();
+        if (state.shortEmaSeedSum() < 0 || state.longEmaSeedSum() < 0
+                || finiteNonpositive(state.shortEma()) || finiteNonpositive(state.longEma())
+                || Double.isFinite(state.shortEma()) != shortReady
+                || Double.isFinite(state.longEma()) != longReady
+                || Double.isFinite(state.macdLine()) != longReady
+                || Double.isFinite(state.signalLine()) != signalReady
+                || longReady && Double.compare(state.macdLine(),
+                        state.shortEma() - state.longEma()) != 0
+                || signalReady && state.macdSamples() == state.macdSignalPeriod()
+                        && Double.compare(state.signalLine(), state.signalEmaSeedSum()
+                                / state.macdSignalPeriod()) != 0) {
+            throw new IllegalArgumentException("technical indicator continuation cache is inconsistent");
+        }
+        if (state.validPriceSamples() <= state.macdShortPeriod()
+                && Double.compare(state.shortEmaSeedSum(),
+                        sumRecentSeed(state.priceHistory(), state.validPriceSamples())) != 0
+                || state.validPriceSamples() <= state.macdLongPeriod()
+                        && Double.compare(state.longEmaSeedSum(),
+                                sumRecentSeed(state.priceHistory(), state.validPriceSamples())) != 0) {
+            throw new IllegalArgumentException("technical indicator EMA seed is inconsistent");
+        }
+        if (state.validPriceSamples() == state.macdShortPeriod()
+                && Double.compare(state.shortEma(), state.shortEmaSeedSum()
+                        / state.macdShortPeriod()) != 0
+                || state.validPriceSamples() == state.macdLongPeriod()
+                        && Double.compare(state.longEma(), state.longEmaSeedSum()
+                                / state.macdLongPeriod()) != 0) {
+            throw new IllegalArgumentException("technical indicator seeded EMA is inconsistent");
+        }
+    }
+
+    private static boolean validNaN(double value) {
+        return Double.isNaN(value) || Double.isFinite(value);
+    }
+
+    private static boolean finiteNonpositive(double value) {
+        return Double.isFinite(value) && value <= 0;
+    }
+
+    private static double sumRecentSeed(List<Double> history, long sampleCount) {
+        double sum = 0.0;
+        int count = Math.toIntExact(sampleCount);
+        for (int index = history.size() - count; index < history.size(); index++) {
+            sum += history.get(index);
+        }
+        return sum;
+    }
+
+    private static void validatePositiveFinite(List<Double> values, String name) {
+        for (Double value : values) {
+            if (value == null || !Double.isFinite(value) || value <= 0.0) {
+                throw new IllegalArgumentException(name + " contains an invalid value");
+            }
+        }
+    }
+
+    /** Immutable detached state for deterministic continuation. */
+    public record State(
+            List<Double> priceHistory,
+            List<Double> highHistory,
+            List<Double> lowHistory,
+            int macdShortPeriod,
+            int macdLongPeriod,
+            int macdSignalPeriod,
+            long validPriceSamples,
+            double shortEmaSeedSum,
+            double longEmaSeedSum,
+            double shortEma,
+            double longEma,
+            int macdSamples,
+            double signalEmaSeedSum,
+            double macdLine,
+            double signalLine,
+            int bollingerPeriod,
+            double bollingerStdDevMultiplier,
+            int kdjPeriod,
+            int kPeriod,
+            int dPeriod) {
+        public State {
+            priceHistory = List.copyOf(priceHistory);
+            highHistory = List.copyOf(highHistory);
+            lowHistory = List.copyOf(lowHistory);
+        }
+
+        public static State empty() {
+            return new State(List.of(), List.of(), List.of(), 12, 26, 9, 0L,
+                    0.0, 0.0, Double.NaN, Double.NaN, 0, 0.0,
+                    Double.NaN, Double.NaN, 20, 2.0, 9, 3, 3);
+        }
+    }
+
     /**
      * 更新價格數據
      */
@@ -331,5 +497,17 @@ public class TechnicalIndicatorsCalculator {
 
         private int size() { return size; }
         private boolean isEmpty() { return size == 0; }
+
+        private List<Double> toList() {
+            List<Double> result = new ArrayList<>(size);
+            for (int index = 0; index < size; index++) result.add(get(index));
+            return List.copyOf(result);
+        }
+
+        private void restore(List<Double> restored) {
+            start = 0;
+            size = 0;
+            for (double value : restored) add(value);
+        }
     }
 }

@@ -1,5 +1,7 @@
 package StockMainAction.model.agent;
 
+import StockMainAction.model.RestoreMutationGuard;
+
 import StockMainAction.model.account.AccountSnapshot;
 import StockMainAction.model.bot.MarketSnapshot;
 import StockMainAction.model.bot.RetailBotConfig;
@@ -39,6 +41,7 @@ import java.util.function.Supplier;
  * facade instead of becoming a dependency of this generic seam.</p>
  */
 public final class NamedAgentRuntime {
+    private final RestoreMutationGuard restoreMutationGuard = new RestoreMutationGuard();
     private static final int MAX_GOAL_HISTORY_ENTRIES = 512;
 
     private final AgentIdentity identity;
@@ -463,6 +466,20 @@ public final class NamedAgentRuntime {
         return identity;
     }
 
+    boolean matchesKevinCadenceCaptureBindings(String actorId, String expectedSymbol,
+            KevinRuntimeSupport expectedSupport,
+            StockMainAction.model.agent.policy.KevinTacticalPolicyAdapter expectedTactical) {
+        return identity.agentId().equals(actorId) && symbol.equals(expectedSymbol)
+                && support == expectedSupport && tacticalPolicy == expectedTactical;
+    }
+
+    boolean matchesCareerKevinRiskRecoveryPolicy(RiskRecoveryPolicy expectedPolicy) {
+        return riskPolicy.getClass()
+                        == StockMainAction.model.agent.policy.KevinRiskPolicyAdapter.class
+                && ((StockMainAction.model.agent.policy.KevinRiskPolicyAdapter) riskPolicy)
+                        .legacyPolicy() == expectedPolicy;
+    }
+
     public String ownerAgentId() {
         return identity.agentId();
     }
@@ -481,6 +498,76 @@ public final class NamedAgentRuntime {
 
     public synchronized long decisionCycleCount() {
         return decisionCycleCount;
+    }
+
+    /** Next deterministic Goal sequence for detached continuation capture. */
+    public synchronized int nextGoalSequence() {
+        return nextGoalSequence;
+    }
+
+    /** Last terminal transition tick, or -1 when none has occurred. */
+    public synchronized int lastTerminalTick() {
+        return lastTerminalTick;
+    }
+
+    /** Captures the exact compatibility Goal owner without advancing policy. */
+    public synchronized ContinuationState captureContinuationState() {
+        return new ContinuationState(ContinuationState.CURRENT_VERSION,
+                identity.agentId(), symbol, currentGoal, lastProgress, goalHistory,
+                nextGoalSequence, lastTerminalTick, decisionCycleCount, goalAwarePath);
+    }
+
+    /** Restores a detached compatibility owner, retaining its handoff path. */
+    public synchronized void restoreExactContinuationState(ContinuationState restored) {
+        restoreMutationGuard.assertAllowed();
+        validateExactContinuationState(restored);
+        currentGoal = restored.currentGoal();
+        lastProgress = restored.progress();
+        goalHistory.clear();
+        goalHistory.addAll(restored.goalHistory());
+        nextGoalSequence = restored.nextGoalSequence();
+        lastTerminalTick = restored.lastTerminalTick();
+        decisionCycleCount = restored.decisionCycleCount();
+        goalAwarePath = restored.goalAwarePath();
+        refreshCadenceMode();
+    }
+
+    public synchronized void validateExactContinuationState(ContinuationState restored) {
+        validateExactContinuationState(identity.agentId(), symbol, restored);
+    }
+
+    /**
+     * Pure DTO validation shared by detached restore and the pre-model
+     * snapshot validator. It deliberately reads no account, clock, or runtime
+     * state so malformed compatibility history is rejected before allocation.
+     */
+    public static void validateExactContinuationState(
+            String expectedActorId, String expectedSymbol, ContinuationState restored) {
+        Objects.requireNonNull(expectedActorId, "expectedActorId");
+        Objects.requireNonNull(expectedSymbol, "expectedSymbol");
+        Objects.requireNonNull(restored, "restored");
+        if (!expectedActorId.equals(restored.actorId())
+                || !expectedSymbol.equals(restored.symbol())) {
+            throw new IllegalArgumentException("named-agent continuation owner mismatch");
+        }
+        validateGoalOwner(expectedActorId, expectedSymbol, restored.currentGoal());
+        for (AgentGoal goal : restored.goalHistory()) {
+            validateGoalOwner(expectedActorId, expectedSymbol, goal);
+        }
+        if (restored.currentGoal() != null && !restored.currentGoal().isTerminal()
+                && restored.progress() == null) {
+            throw new IllegalArgumentException("active Goal requires restored progress");
+        }
+        if (restored.currentGoal() != null && restored.progress() != null
+                && !new GoalProgressEvaluator().matchesGoal(
+                        restored.currentGoal(), restored.progress())) {
+            throw new IllegalArgumentException("named-agent Goal progress is internally inconsistent");
+        }
+        int minimumNextSequence = nextSequenceAfter(
+                restored.goalHistory(), restored.currentGoal());
+        if (restored.nextGoalSequence() < minimumNextSequence) {
+            throw new IllegalArgumentException("named-agent Goal sequence would be reused");
+        }
     }
 
     /**
@@ -515,6 +602,85 @@ public final class NamedAgentRuntime {
         currentGoal = null;
         lastProgress = null;
         lastTerminalTick = -1;
+    }
+
+    /**
+     * Restore-only lifecycle seam.  It installs already-validated immutable
+     * Goal data and does not propose, evaluate, or transition a Goal.
+     */
+    public synchronized void restoreContinuationState(
+            AgentGoal restoredCurrentGoal,
+            GoalProgress restoredProgress,
+            List<AgentGoal> restoredHistory,
+            long restoredDecisionCycleCount,
+            int restoredNextGoalSequence,
+            int restoredLastTerminalTick,
+            boolean restoredGoalAwarePath) {
+        restoreMutationGuard.assertAllowed();
+        if (restoredDecisionCycleCount < 0 || restoredNextGoalSequence < 1
+                || restoredLastTerminalTick < -1) {
+            throw new IllegalArgumentException("invalid named-agent continuation counters");
+        }
+        validateGoalOwner(identity.agentId(), symbol, restoredCurrentGoal);
+        if (restoredHistory != null) {
+            for (AgentGoal goal : restoredHistory) {
+                validateGoalOwner(identity.agentId(), symbol, goal);
+            }
+        }
+        if (restoredCurrentGoal != null && !restoredCurrentGoal.isTerminal()
+                && restoredProgress == null) {
+            throw new IllegalArgumentException("active Goal requires restored progress");
+        }
+        currentGoal = restoredCurrentGoal;
+        lastProgress = restoredProgress;
+        goalHistory.clear();
+        if (restoredHistory != null) goalHistory.addAll(restoredHistory);
+        decisionCycleCount = restoredDecisionCycleCount;
+        nextGoalSequence = restoredNextGoalSequence;
+        lastTerminalTick = restoredLastTerminalTick;
+        goalAwarePath = restoredGoalAwarePath;
+        refreshCadenceMode();
+    }
+
+    public void bindRestoreMutationGuard(Runnable guard) {
+        restoreMutationGuard.bind(guard);
+    }
+
+    public record ContinuationState(
+            int version,
+            String actorId,
+            String symbol,
+            AgentGoal currentGoal,
+            GoalProgress progress,
+            List<AgentGoal> goalHistory,
+            int nextGoalSequence,
+            int lastTerminalTick,
+            long decisionCycleCount,
+            boolean goalAwarePath) {
+        public static final int CURRENT_VERSION = 1;
+        private static final int MAX_HISTORY_ENTRIES = 512;
+
+        public ContinuationState {
+            actorId = Objects.requireNonNull(actorId, "actorId").strip();
+            symbol = Objects.requireNonNull(symbol, "symbol").strip();
+            goalHistory = goalHistory == null ? List.of() : List.copyOf(goalHistory);
+            if (version != CURRENT_VERSION || actorId.isEmpty() || symbol.isEmpty()
+                    || nextGoalSequence < 1 || lastTerminalTick < -1
+                    || decisionCycleCount < 0 || goalHistory.size() > MAX_HISTORY_ENTRIES) {
+                throw new IllegalArgumentException("invalid named-agent continuation state");
+            }
+            if (currentGoal != null && !currentGoal.isTerminal() && progress == null) {
+                throw new IllegalArgumentException("active Goal requires continuation progress");
+            }
+        }
+    }
+
+    private static void validateGoalOwner(String expectedActorId, String expectedSymbol,
+            AgentGoal goal) {
+        if (goal != null && (!expectedActorId.equals(goal.ownerAgentId())
+                || !expectedSymbol.equals(goal.symbol()))) {
+            throw new IllegalArgumentException("restored Goal identity does not match runtime");
+        }
     }
 
     private void ensureGoal(AgentRuntimeContext context) {

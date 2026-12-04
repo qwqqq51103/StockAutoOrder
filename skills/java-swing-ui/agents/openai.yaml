@@ -1,0 +1,7 @@
+interface:
+  display_name: "Java Swing UI"
+short_description: "Autonomous Swing discovery, offscreen visual QA, and implementation"
+default_prompt: "Use $java-swing-ui to autonomously discover, render, inspect, and review this Swing UI."
+
+policy:
+  allow_implicit_invocation: true

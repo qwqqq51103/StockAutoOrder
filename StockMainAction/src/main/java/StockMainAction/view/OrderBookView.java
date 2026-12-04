@@ -373,6 +373,14 @@ public class OrderBookView {
         if (tradeWindow.add(transaction)) updateInOutRatio();
     }
 
+    public void recordTrade(boolean buyerInitiated, int volume) {
+        if (!SwingUtilities.isEventDispatchThread()) {
+            SwingUtilities.invokeLater(() -> recordTrade(buyerInitiated, volume));
+            return;
+        }
+        if (tradeWindow.add(buyerInitiated, volume)) updateInOutRatio();
+    }
+
     // Compatibility snapshot API: prices do not override the committed aggressor direction.
     public void updateInOutRatioByTrades(java.util.List<Transaction> recentTrades, double bestBid, double bestAsk) {
         if (!SwingUtilities.isEventDispatchThread()) {

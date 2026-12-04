@@ -1,5 +1,7 @@
 package StockMainAction.model.agent;
 
+import StockMainAction.model.RestoreMutationGuard;
+
 import StockMainAction.model.account.AccountSnapshot;
 import StockMainAction.model.agent.LaoWangGoalDecisionCoordinator.CandidateFeasibility;
 import StockMainAction.model.agent.policy.AgentGoalPolicy;
@@ -18,6 +20,7 @@ import java.util.Collection;
  * authority.
  */
 public final class LaoWangGoalShadowRuntime {
+    private final RestoreMutationGuard restoreMutationGuard = new RestoreMutationGuard();
     private final String actorId;
     private final String symbol;
     private final LaoWangBeliefGoalInterpreter interpreter;
@@ -31,6 +34,7 @@ public final class LaoWangGoalShadowRuntime {
     private boolean active;
     private long reportedDuplicateGoalEvaluationCount;
     private LaoWangGoalDecisionCoordinator.Evaluation lastEvaluation;
+    private GoalEvidenceState restoredEvidenceState;
 
     public LaoWangGoalShadowRuntime(String actorId, String symbol) {
         this.actorId = requireNonBlank(actorId, "actorId");
@@ -50,9 +54,45 @@ public final class LaoWangGoalShadowRuntime {
         diagnostics.reset();
         reportedDuplicateGoalEvaluationCount = 0;
         lastEvaluation = null;
+        restoredEvidenceState = null;
     }
 
+    /**
+     * Restore-only continuation seam for GOAL_SHADOW.  It rebuilds the
+     * bounded coordinator window without evaluating a policy, consuming a
+     * queue, or touching a production Goal.
+     */
+    public synchronized void restoreContinuationState(
+            ShadowGoal restoredShadowGoal,
+            ShadowGoal restoredTerminalGoal,
+            GoalEvidenceState restoredEvidence,
+            int restoredNextGoalSequence) {
+        restoreMutationGuard.assertAllowed();
+        Objects.requireNonNull(restoredEvidence, "restoredEvidence");
+        coordinator.restoreContinuationState(restoredShadowGoal, restoredTerminalGoal,
+                restoredEvidence, restoredNextGoalSequence);
+        active = true;
+        riskRecoveryPolicy.reset(null);
+        diagnostics.reset();
+        reportedDuplicateGoalEvaluationCount = 0;
+        lastEvaluation = null;
+        restoredEvidenceState = restoredEvidence;
+    }
+
+    public void bindRestoreMutationGuard(Runnable guard) { restoreMutationGuard.bind(guard); }
+
     public synchronized boolean active() { return active; }
+
+    synchronized boolean isInactiveAndEmpty() {
+        LaoWangGoalDecisionCoordinator.ContinuationState emptyCoordinator =
+                new LaoWangGoalDecisionCoordinator(actorId, symbol)
+                        .captureExactContinuationState();
+        return !active && coordinator.captureExactContinuationState().equals(emptyCoordinator)
+                && riskRecoveryPolicy.captureState().equals(new RiskRecoveryPolicy().captureState())
+                && reportedDuplicateGoalEvaluationCount == 0
+                && lastEvaluation == null && restoredEvidenceState == null
+                && diagnosticsSnapshot().equals(GoalShadowDiagnosticsSnapshot.empty(actorId));
+    }
 
     public synchronized Evaluation evaluate(
             AgentRuntimeContext context,
@@ -101,13 +141,15 @@ public final class LaoWangGoalShadowRuntime {
                 decision.assessment(), decision, decision.tacticalSignal(), tactical, risk,
                 context.settledHoldings(), feasibility, attribution, executionAssessment),
                 lastEvaluation, openOrders);
+        restoredEvidenceState = null;
         return new Evaluation(lastEvaluation, tactical, risk, feasibility, executionAssessment);
     }
 
     public synchronized GoalShadowDiagnosticsSnapshot diagnosticsSnapshot() {
         if (lastEvaluation == null) {
             return diagnostics.snapshot(active, coordinator.currentShadowGoal(),
-                    coordinator.lastTerminalGoal(), GoalEvidenceState.empty(actorId));
+                    coordinator.lastTerminalGoal(), restoredEvidenceState == null
+                            ? GoalEvidenceState.empty(actorId) : restoredEvidenceState);
         }
         return diagnostics.snapshot(active, coordinator.currentShadowGoal(),
                 coordinator.lastTerminalGoal(), lastEvaluation.evidenceState());

@@ -32,15 +32,30 @@ public final class InstitutionalTraderAI implements Trader {
         }
         public String code() { return code; }
         public String label() { return label; }
-        public int baseCooldown() { return baseCooldown; }
-        public double maxPosition() { return maxPosition; }
-        public double minCashRatio() { return minCashRatio; }
-        public double maxCashRatio() { return maxCashRatio; }
-        public double trendWeight() { return trendWeight; }
-        public double meanWeight() { return meanWeight; }
-        public double patternWeight() { return patternWeight; }
+        public int baseCooldown() { throw strategyProfileUnavailable(); }
+        public double maxPosition() { throw strategyProfileUnavailable(); }
+        public double minCashRatio() { throw strategyProfileUnavailable(); }
+        public double maxCashRatio() { throw strategyProfileUnavailable(); }
+        public double trendWeight() { throw strategyProfileUnavailable(); }
+        public double meanWeight() { throw strategyProfileUnavailable(); }
+        public double patternWeight() { throw strategyProfileUnavailable(); }
         public int maxQuantity() {
+            throw strategyProfileUnavailable();
+        }
+
+        int configuredBaseCooldown() { return baseCooldown; }
+        double configuredMaxPosition() { return maxPosition; }
+        double configuredMinCashRatio() { return minCashRatio; }
+        double configuredMaxCashRatio() { return maxCashRatio; }
+        double configuredTrendWeight() { return trendWeight; }
+        double configuredMeanWeight() { return meanWeight; }
+        double configuredPatternWeight() { return patternWeight; }
+        int configuredMaxQuantity() {
             return this == FOREIGN ? 8_000 : this == INVESTMENT_TRUST ? 4_000 : 2_000;
+        }
+
+        private static IllegalStateException strategyProfileUnavailable() {
+            return new IllegalStateException("Institutional strategy profile is not publicly available");
         }
     }
 
@@ -62,6 +77,7 @@ public final class InstitutionalTraderAI implements Trader {
     private OrderIntent lastIntent;
     private StrategyExecutionResult lastExecutionResult;
     private boolean sourceEvaluated;
+    private boolean careerLegacyCadenceTransferred;
 
     public InstitutionalTraderAI(Type type, int number, double cash, int stocks,
             StockMarketModel model, OrderBook orderBook, Stock stock, Random random) {
@@ -78,6 +94,7 @@ public final class InstitutionalTraderAI implements Trader {
     }
 
     public void makeDecision() {
+        assertCareerDecisionMutationAdmitted();
         beginRuntimeCycle();
         InstitutionalLegacyCadenceAdapter.Gate gate = legacyCadence.beforeSourceEvaluation();
         if (!gate.sourceAllowed()) return;
@@ -93,6 +110,7 @@ public final class InstitutionalTraderAI implements Trader {
 
     InstitutionalDecision assessDecision(StockMainAction.model.bot.MarketSnapshot snapshot,
             MarketEventDefinition.Effect event) {
+        assertCareerDecisionMutationAdmitted();
         InstitutionalDecision decision = decisionSource.assess(new InstitutionalDecisionSource.Input(
                 type, account.snapshot(), snapshot, event,
                 orderBook::getTickSize, orderBook::adjustPriceToUnit));
@@ -101,17 +119,122 @@ public final class InstitutionalTraderAI implements Trader {
         return decision;
     }
 
-    InstitutionalDecisionSource decisionSource() { return decisionSource; }
-    InstitutionalLegacyCadenceAdapter legacyCadence() { return legacyCadence; }
-    OrderBook orderBook() { return orderBook; }
-    Stock stock() { return stock; }
-    Random random() { return random; }
+    InstitutionalDecisionSource decisionSource() {
+        rejectCareerMutableDependencyAlias();
+        return decisionSource;
+    }
+    InstitutionalLegacyCadenceAdapter legacyCadence() {
+        if (model != null && model.isCareerSession()) {
+            if (careerLegacyCadenceTransferred) {
+                throw new IllegalStateException("Career institutional cadence was already transferred");
+            }
+            careerLegacyCadenceTransferred = true;
+        }
+        return legacyCadence;
+    }
+    OrderBook orderBook() {
+        assertCareerDecisionMutationAdmitted();
+        return orderBook;
+    }
+    Stock stock() {
+        rejectCareerMutableDependencyAlias();
+        return stock;
+    }
+    Random random() {
+        rejectCareerMutableDependencyAlias();
+        return random;
+    }
     int currentTick() { return model.getTimeStep(); }
     int cooldownValue() { return cooldown; }
-    boolean consumeCooldownForRuntime() { return cooldown-- > 0; }
+    boolean consumeCooldownForRuntime() {
+        assertCareerDecisionMutationAdmitted();
+        return cooldown-- > 0;
+    }
+
+    /** Read-only logical cadence state for the Phase 2F.2A capture seam. */
+    public int getCooldownTicksForSnapshot() { return Math.max(0, cooldown); }
+
+    /** Read-only source-cycle tick for detached actor runtime capture. */
+    public int getRuntimeTraceTickForSnapshot() { return runtimeTraceTick; }
+
+    CareerInstitutionalCoreOwnerSnapshot.ActorState
+            captureCareerInstitutionalCoreStateForOwner(
+                    StockMarketModel.CareerInstitutionalCoreDecisionCapturePermit permit) {
+        Objects.requireNonNull(permit, "permit").consumeFor(this);
+        return careerInstitutionalCoreStateForOwner(permit);
+    }
+
+    private CareerInstitutionalCoreOwnerSnapshot.ActorState careerInstitutionalCoreStateForOwner(
+            StockMarketModel.CareerInstitutionalCoreDecisionCapturePermit permit) {
+        return new CareerInstitutionalCoreOwnerSnapshot.ActorState(cooldown, status,
+                careerLegacyCadenceTransferred,
+                legacyCadence.snapshotFirstSeenTicksForCareerOwner(permit));
+    }
+
+    boolean matchesCareerInstitutionalCoreStateForOwner(
+            CareerInstitutionalCoreOwnerSnapshot.ActorState expected) {
+        Objects.requireNonNull(expected, "expected");
+        return cooldown == expected.cooldownTicks()
+                && status.equals(expected.status())
+                && careerLegacyCadenceTransferred == expected.careerLegacyCadenceTransferred()
+                && legacyCadence.snapshotFirstSeenTicksForCareerReadback()
+                        .equals(expected.firstSeenOrderAges());
+    }
+
+    boolean isBoundToCareerInstitutionalCoreOwner(
+            StockMarketModel candidate, OrderBook expectedOrderBook, Stock expectedStock) {
+        return model == candidate && orderBook == expectedOrderBook && stock == expectedStock
+                && account != null && decisionSource != null && legacyCadence != null;
+    }
+
+    void validateCareerInstitutionalCoreStateForRestore(
+            CareerInstitutionalCoreOwnerSnapshot.ActorState restored, int restoreTick) {
+        Objects.requireNonNull(restored, "restored");
+        if (restored.status().isBlank()) {
+            throw new IllegalArgumentException("invalid Career institutional core state");
+        }
+        legacyCadence.validateFirstSeenTicksForCareerRestore(
+                restored.firstSeenOrderAges(), restoreTick);
+    }
+
+    void restoreCareerInstitutionalCoreStateForOwner(
+            CareerInstitutionalCoreOwnerSnapshot.ActorState restored, int restoreTick) {
+        validateCareerInstitutionalCoreStateForRestore(restored, restoreTick);
+        model.assertRestoreMutationAllowed();
+        legacyCadence.restoreFirstSeenTicksForCareerOwner(
+                restored.firstSeenOrderAges(), restoreTick);
+        cooldown = restored.cooldownTicks();
+        status = restored.status();
+        careerLegacyCadenceTransferred = restored.careerLegacyCadenceTransferred();
+        runtimeTraceTick = -1;
+        lastCadenceGate = null;
+        lastDecision = null;
+        lastIntent = null;
+        lastExecutionResult = null;
+        sourceEvaluated = false;
+    }
+
+    /** Restore-only cadence state; no institutional source evaluation runs. */
+    public void restoreContinuationState(int restoredCooldown, String restoredStatus,
+            int restoredRuntimeTraceTick) {
+        if (model != null) model.assertRestoreMutationAllowed();
+        if (restoredCooldown < 0 || restoredRuntimeTraceTick < -1
+                || restoredStatus == null || restoredStatus.isBlank()) {
+            throw new IllegalArgumentException("invalid institutional continuation state");
+        }
+        cooldown = restoredCooldown;
+        status = restoredStatus;
+        runtimeTraceTick = restoredRuntimeTraceTick;
+        lastCadenceGate = null;
+        lastDecision = null;
+        lastIntent = null;
+        lastExecutionResult = null;
+        sourceEvaluated = false;
+    }
 
     /** Begins an actor-scoped validation cycle without changing gameplay state. */
     void beginRuntimeCycle() {
+        assertCareerDecisionMutationAdmitted();
         runtimeTraceTick = currentTick();
         lastCadenceGate = null;
         lastDecision = null;
@@ -122,11 +245,13 @@ public final class InstitutionalTraderAI implements Trader {
 
     /** Records the actual cadence gate; it performs no additional decision work. */
     void recordCadenceGate(InstitutionalLegacyCadenceAdapter.Gate gate) {
+        assertCareerDecisionMutationAdmitted();
         lastCadenceGate = Objects.requireNonNull(gate, "gate");
     }
 
     /** Records the actual gateway result; account/order truth remains downstream. */
     void recordIntentExecution(OrderIntent intent, StrategyExecutionResult result) {
+        assertCareerDecisionMutationAdmitted();
         lastIntent = Objects.requireNonNull(intent, "intent");
         lastExecutionResult = Objects.requireNonNull(result, "result");
     }
@@ -138,6 +263,7 @@ public final class InstitutionalTraderAI implements Trader {
     }
     void applyDecisionOutcome(InstitutionalDecision decision) {
         if (decision == null) return;
+        assertCareerDecisionMutationAdmitted();
         status = decision.status();
         if (decision.cooldownCommit()) cooldown = decision.cooldownTicks();
     }
@@ -158,6 +284,19 @@ public final class InstitutionalTraderAI implements Trader {
     @Override public String getDisplayName() { return displayName; }
     @Override public void updateAfterTransaction(String type, int volume, double price) { }
     @Override public void updateAverageCostPrice(String type, int volume, double price) { }
+
+    private void assertCareerDecisionMutationAdmitted() {
+        if (model != null && model.isCareerSession()) {
+            model.assertCareerOrderAdmissionAllowed(
+                    StockMarketModel.CareerOrderMutation.PROCESS_ORDERS, null, this);
+        }
+    }
+
+    private void rejectCareerMutableDependencyAlias() {
+        if (model != null && model.isCareerSession()) {
+            throw new IllegalStateException("Career institutional dependencies are not directly available");
+        }
+    }
 
     record RuntimeTrace(
             int tick,

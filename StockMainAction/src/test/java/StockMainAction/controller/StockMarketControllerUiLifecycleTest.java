@@ -1,14 +1,19 @@
 package StockMainAction.controller;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 import StockMainAction.model.StockMarketModel;
 import StockMainAction.model.core.Transaction;
 import StockMainAction.view.ControlView;
 import StockMainAction.view.MainView;
 import StockMainAction.view.OrderViewer;
 import StockMainAction.view.TransactionHistoryViewer;
+import StockMainAction.view.trading.TradingDesktopPanel;
 import java.awt.GraphicsEnvironment;
 import java.awt.Window;
+import java.lang.reflect.Field;
 import javax.swing.SwingUtilities;
 import org.junit.Assume;
 import org.junit.Test;
@@ -41,6 +46,19 @@ public class StockMarketControllerUiLifecycleTest {
             ControlView controlView = new ControlView();
             StockMarketController controller = new StockMarketController(model, mainView, controlView);
             try {
+                try {
+                    Field productionField = MainView.class.getDeclaredField("productionTradingDesktopPanel");
+                    productionField.setAccessible(true);
+                    Field legacyField = MainView.class.getDeclaredField("formalTradingScreenPanel");
+                    legacyField.setAccessible(true);
+                    Object productionPanel = productionField.get(mainView);
+                    assertNotNull("production trading desktop must be installed at startup", productionPanel);
+                    assertTrue(productionPanel instanceof TradingDesktopPanel);
+                    assertNull("legacy formal screen must not own the production tab", legacyField.get(mainView));
+                } catch (ReflectiveOperationException exception) {
+                    throw new AssertionError("unable to inspect production trading panel", exception);
+                }
+
                 mainView.setVisible(true);
                 controlView.setVisible(true);
                 controller.startSimulation();

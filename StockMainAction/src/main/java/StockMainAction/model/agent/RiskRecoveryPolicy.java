@@ -180,6 +180,93 @@ public final class RiskRecoveryPolicy {
         return lastEvaluation;
     }
 
+    /** Pure continuation view for snapshot capture; no recovery evaluation runs. */
+    public synchronized StateSnapshot captureState() {
+        return new StateSnapshot(trackedGoalId, stableTicks, lastEvaluationTick,
+                requiredStableTicks, maxPauseTicks, lastEvaluation);
+    }
+
+    /** Restore-only risk episode state; it never re-evaluates the market. */
+    public synchronized void restoreState(StateSnapshot state) {
+        Objects.requireNonNull(state, "state");
+        if (state.requiredStableTicks() != requiredStableTicks
+                || state.maxPauseTicks() != maxPauseTicks) {
+            throw new IllegalArgumentException("risk policy configuration does not match");
+        }
+        if (state.stableTicks() < 0 || state.lastEvaluationTick() < Integer.MIN_VALUE
+                || state.trackedGoalId() == null) {
+            throw new IllegalArgumentException("invalid risk continuation state");
+        }
+        Evaluation evaluation = state.lastEvaluation();
+        if (evaluation != null) {
+            if (evaluation.stableTicks() < 0 || evaluation.pauseAgeTicks() < 0) {
+                throw new IllegalArgumentException("invalid risk evaluation state");
+            }
+            evaluation = new Evaluation(evaluation.state(), evaluation.cause(),
+                    evaluation.riskActive(), evaluation.defensiveRequired(),
+                    evaluation.recoverySafe(), evaluation.resolved(),
+                    evaluation.fallbackActive(), evaluation.stableTicks(),
+                    evaluation.pauseAgeTicks(), evaluation.stopDistance(),
+                    evaluation.reasonCode());
+        }
+        trackedGoalId = state.trackedGoalId();
+        stableTicks = state.stableTicks();
+        lastEvaluationTick = state.lastEvaluationTick();
+        lastEvaluation = evaluation;
+    }
+
+    public record StateSnapshot(
+            String trackedGoalId,
+            int stableTicks,
+            int lastEvaluationTick,
+            int requiredStableTicks,
+            int maxPauseTicks,
+            Evaluation lastEvaluation) {
+        public StateSnapshot {
+            trackedGoalId = trackedGoalId == null ? "" : trackedGoalId.strip();
+            if (stableTicks < 0 || lastEvaluationTick < Integer.MIN_VALUE
+                    || requiredStableTicks <= 0 || maxPauseTicks < requiredStableTicks) {
+                throw new IllegalArgumentException("invalid risk continuation state");
+            }
+        }
+    }
+
+    /** Raw owner-only continuation copy; unlike StateSnapshot, it preserves partial state. */
+    static record OwnerState(
+            String trackedGoalId,
+            int stableTicks,
+            int lastEvaluationTick,
+            int requiredStableTicks,
+            int maxPauseTicks,
+            Evaluation lastEvaluation) { }
+
+    /** Copies exact authoritative fields for the fixed Career owner capture route. */
+    synchronized OwnerState captureOwnerState() {
+        return new OwnerState(trackedGoalId, stableTicks, lastEvaluationTick,
+                requiredStableTicks, maxPauseTicks, lastEvaluation);
+    }
+
+    /** Rehydrates the exact owner-only state without applying the legacy snapshot normalization. */
+    synchronized void restoreCareerOwnerState(
+            CareerKevinRiskRecoveryOwnerSnapshot.PolicyState restored) {
+        Objects.requireNonNull(restored, "restored");
+        if (restored.requiredStableTicks() != requiredStableTicks
+                || restored.maxPauseTicks() != maxPauseTicks) {
+            throw new IllegalArgumentException(
+                    "Career Kevin risk policy configuration does not match");
+        }
+        trackedGoalId = restored.trackedGoalId();
+        stableTicks = restored.stableTicks();
+        lastEvaluationTick = restored.lastEvaluationTick();
+        CareerKevinRiskRecoveryOwnerSnapshot.EvaluationState evaluation =
+                restored.lastEvaluation();
+        lastEvaluation = evaluation == null ? null : new Evaluation(evaluation.state(),
+                evaluation.cause(), evaluation.riskActive(), evaluation.defensiveRequired(),
+                evaluation.recoverySafe(), evaluation.resolved(), evaluation.fallbackActive(),
+                evaluation.stableTicks(), evaluation.pauseAgeTicks(), evaluation.stopDistance(),
+                evaluation.reasonCode());
+    }
+
     private static Cause causeOf(
             boolean validMarket,
             boolean legacyRiskOverride,

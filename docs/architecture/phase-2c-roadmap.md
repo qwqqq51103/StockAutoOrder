@@ -204,3 +204,112 @@ activation sign-off。至少包含：
 - Phase2D 或其他未定義 phase；
 - production UI 顯示 NPC private inference；
 - formal long-run activation gate before the relevant implementation phase。
+
+## Roadmap current gate — 2026-09-14
+
+以下是目前 roadmap 的 current-state correction；前文保留各 Phase 的歷史規劃與當時
+scope guard，不將歷史上的 `NOT ACTIVATED` 敘述解讀為撤銷已完成的 gate：
+
+- Phase2C.6：**COMPLETE — ACCEPT_GOAL_AWARE / CLOSED FOR NOW**。
+- Phase2C production default：**BELIEF_OFF**；接受 actor-scoped opt-in 不等於自動 rollout。
+- Phase2C.7 Memory／Relationship／Attention／Career：**DEFERRED**。
+- Phase2D：**IN PROGRESS — Black Shark Cognitive Reuse**。
+- Phase2D.1：**CURRENT — PASS_DESIGN / READY_FOR_BLACK_SHARK_OBSERVE**。
+- Black Shark 現有 `LEGACY`／`CANDIDATE` behavior、startup default 與 institutional
+  execution／risk／cadence boundary 保持不變；本 phase 沒有 cognitive production wiring。
+- 下一階段僅可開始 Black Shark Observe-only characterization；不得自動開始
+  Phase2D.2 以後的 Goal shadow／GOAL_AWARE activation、Memory、Relationship、Attention、
+  Career 或其他 actor migration。
+
+詳細 Phase2D.1 設計：
+`docs/architecture/black-shark-cognitive-v1-design.md`。
+
+## Roadmap current gate — Phase2D.2 — 2026-09-14
+
+Phase2D.2 已完成 Black Shark 的 Observe-only Cognitive V1 characterization，並取得
+**ACCEPT_BLACK_SHARK_COGNITIVE_V1**。本 gate 只接受 Belief inference 的 actor-private
+observe-only 狀態，不代表 Goal shadow 或 GOAL_AWARE 已啟用。
+
+- Final proposition set：5 個 Black Shark actor-specific propositions；
+  `market_impact_tolerance` 經 controlled fixture 與 formal run 決定 **ACCEPT**。
+- `BELIEF_OFF` 與 `OBSERVE_ONLY` 在正式 `42/1001/20260911/987654 × 1500`、
+  `987654 × 5000`、`987654 × 10000` control pairs 維持 market、account、OrderBook、
+  order、trade、inventory 與 Black Shark decision/cadence/intent/execution fingerprint
+  exact parity；same-seed observe-only replay 通過。
+- Observe-only runtime 保持既有 institutional decision、cadence、Risk、Execution、
+  OrderBook、AccountLedger 與 price ownership；own execution facts 以 T+1 queue 進入
+  Belief observation，沒有新增 Random 或 unbounded state。
+- 完整回歸：`467 tests, 0 failures, 0 errors, 2 skipped`；新增 Phase2D.2 targeted
+  tests 全部通過；baseline 為 `448 / 0 / 0 / 2`。
+- Black Shark production default 仍為 **LEGACY + BELIEF_OFF**；Mode 只可透過
+  actor-scoped explicit opt-in 在 tick boundary 啟用，離開 observe-only 會清理 private
+  Belief/evidence/diagnostics queue，不影響 market/account/RNG。
+- Phase2D.3：**READY_FOR_GOAL_SHADOW，但未開始**。本 phase 完成後停止；不得自動
+  開始 Goal shadow、GOAL_AWARE、Memory、Relationship、Attention、Career 或其他 actor
+  migration。
+
+詳細 Phase2D.2 evidence：
+`docs/implementation/phase-2d2-black-shark-observe-only-characterization-report.md`。
+
+## Roadmap current gate — Phase2D.3 — 2026-09-14
+
+Phase2D.3 已完成 Black Shark 的 Goal Shadow 與 institutional lifecycle hardening，
+並取得 **ACCEPT_BLACK_SHARK_SHADOW**。本 gate 是 shadow-only：Belief 可經由
+`BlackSharkBeliefGoalInterpreter` 與單一 `BlackSharkGoalDecisionCoordinator` 形成
+private `BlackSharkShadowGoal`，但不得 mutate actual `AgentGoal`，也不得進入
+Tactical、Risk、Execution、OrderIntent、Order、Trade 或 price。
+
+- Black Shark actor：`actor.black_shark_capital`；stable identity 與
+  `InstitutionalTraderAI / FOREIGN_1` binding 不變。
+- GOAL_SHADOW：actor-scoped、explicit opt-in、tick-boundary apply；startup default
+  仍為 `LEGACY + BELIEF_OFF`。
+- CREATE：T proposal、T+1 activation；no same-tick replace／opposite goal；只有
+  `BUILD_POSITION` 與 `REDUCE_POSITION`。
+- Lifecycle：completion-first、settled-only progress、Risk-only pause/resume、
+  persistent contradiction invalidation、cross-direction 5 ticks、same-direction
+  cooldown 80 ticks。
+- Existing institutional actual route、OrderBook、AccountLedger、settlement、price
+  ownership 與 other-actor behavior 維持原有 boundary。
+- 完整回歸：`491 tests, 0 failures, 0 errors, 2 skipped`；Phase2D.3 formal
+  `4×1500 + 5000 + 10000`、parity、determinism、rollback 與 targeted fixtures 通過。
+- 分類：**COHERENT_WITH_MINOR_LIMITATIONS**；長 `PRIMARY_NOT_ACTIVE` NO_GOAL 是
+  characterization residual，未以 P&L 或未授權 tuning 處理。
+- Phase2D.4：**READY_FOR_GOAL_AWARE_ACTIVATION_GATE**，但本 phase 不自動開始
+  GOAL_AWARE、Memory、Relationship、Attention、Career 或其他 actor migration。
+
+詳細 contract：
+`docs/architecture/black-shark-goal-shadow-v1-contract.md`。
+詳細 evidence：
+`docs/implementation/phase-2d3-black-shark-goal-shadow-report.md`。
+
+## Roadmap current gate — Phase2D.4 — 2026-09-14
+
+Phase2D.4 已完成 Black Shark 的 GOAL_AWARE controlled activation gate，並取得
+**ACCEPT_GOAL_AWARE**。這是 actor-scoped production Goal ownership transition，
+不是 production default rollout；Black Shark 的 startup/default 仍是
+`LEGACY + BELIEF_OFF`。
+
+- `actor.black_shark_capital` 在明確、tick-boundary 的 `GOAL_AWARE` 下，將已接受的
+  `BeliefView → BlackSharkGoalEvidenceAssessment → GoalDecision` 接到實際
+  `AgentGoal` lifecycle；`BlackSharkGoalAwareRuntime` 是唯一 actual Goal owner。
+- Shadow 與 aware 共用 `BlackSharkGoalDecisionCoordinator`，只以 mutation target
+  區分；CREATE 維持 T proposal／T+1 actual activation，completion-first、settled-only
+  progress、Risk-only PAUSE/RESUME、no same-tick opposite/replacement。
+- Tactical、Risk、InstitutionalExecutionStrategy、OrderBook、AccountLedger、
+  settlement 與 price ownership 未被 Belief 越界改寫；Belief 沒有 direct
+  `OrderIntent`、Order、Trade 或 price authority。
+- `GOAL_AWARE → GOAL_SHADOW → OBSERVE_ONLY → BELIEF_OFF` rollback 在 tick boundary
+  通過；live actual Goal 以相同 ID handoff，pending CREATE 不會偷偷變成 actual Goal，
+  re-entry 會建立 clean cognitive epoch。
+- 正式 `42/1001/20260911/987654 × 1500`、`987654 × 5000`、`987654 × 10000`、
+  same-seed replay、wrong-belief、risk pause/recovery、completion、account/order/
+  market invariant 與 501-test regression 全數通過；未使用 P&L 或 control 優劣作 gate。
+- Phase2D overall：**COMPLETE — BLACK_SHARK_COGNITIVE_AGENT_V1_COMPLETE**。
+- Production default 仍維持 `LEGACY + BELIEF_OFF`；下一步只能另行決定 controlled
+  rollout。不得自動開始 Memory、Relationship、Attention、Career 或其他 actor
+  migration。
+
+詳細 contract：
+`docs/architecture/black-shark-goal-aware-v1-contract.md`。
+詳細 evidence：
+`docs/implementation/phase-2d4-black-shark-goal-aware-activation-report.md`。

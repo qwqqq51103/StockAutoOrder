@@ -91,6 +91,71 @@ public final class InstitutionalLegacyCadenceAdapter {
         return snapshotAt(owner.currentTick());
     }
 
+    List<CareerInstitutionalCoreOwnerSnapshot.FirstSeenOrderAge>
+            snapshotFirstSeenTicksForCareerOwner(
+                    StockMarketModel.CareerInstitutionalCoreDecisionCapturePermit permit) {
+        Objects.requireNonNull(permit, "permit");
+        if (!permit.authorizesCadenceRead(owner)) {
+            throw new IllegalStateException(
+                    "Career institutional cadence capture is not authorized");
+        }
+        return copyFirstSeenTicks();
+    }
+
+    List<CareerInstitutionalCoreOwnerSnapshot.FirstSeenOrderAge>
+            snapshotFirstSeenTicksForCareerReadback() {
+        return copyFirstSeenTicks();
+    }
+
+    private List<CareerInstitutionalCoreOwnerSnapshot.FirstSeenOrderAge> copyFirstSeenTicks() {
+        List<CareerInstitutionalCoreOwnerSnapshot.FirstSeenOrderAge> entries =
+                new ArrayList<>(firstSeenTicks.size());
+        for (Map.Entry<Long, Integer> entry : firstSeenTicks.entrySet()) {
+            Long sequence = entry.getKey();
+            Integer firstSeenTick = entry.getValue();
+            if (sequence == null || firstSeenTick == null
+                    || sequence < 1L || firstSeenTick < 0) {
+                throw new IllegalStateException(
+                        "Career institutional cadence state is invalid");
+            }
+            entries.add(new CareerInstitutionalCoreOwnerSnapshot.FirstSeenOrderAge(
+                    sequence, firstSeenTick));
+        }
+        entries.sort(java.util.Comparator.comparingLong(
+                CareerInstitutionalCoreOwnerSnapshot.FirstSeenOrderAge::orderSequence));
+        return List.copyOf(entries);
+    }
+
+    void validateFirstSeenTicksForCareerRestore(
+            List<CareerInstitutionalCoreOwnerSnapshot.FirstSeenOrderAge> entries,
+            int restoreTick) {
+        Objects.requireNonNull(entries, "entries");
+        if (restoreTick < 0) {
+            throw new IllegalArgumentException("Career institutional restore tick is invalid");
+        }
+        Map<Long, Integer> restored = new HashMap<>();
+        for (CareerInstitutionalCoreOwnerSnapshot.FirstSeenOrderAge entry : entries) {
+            if (entry == null || entry.orderSequence() < 1L || entry.firstSeenTick() < 0
+                    || entry.firstSeenTick() > restoreTick
+                    || restored.putIfAbsent(entry.orderSequence(), entry.firstSeenTick()) != null) {
+                throw new IllegalArgumentException(
+                        "Career institutional cadence restore state is invalid");
+            }
+        }
+    }
+
+    void restoreFirstSeenTicksForCareerOwner(
+            List<CareerInstitutionalCoreOwnerSnapshot.FirstSeenOrderAge> entries,
+            int restoreTick) {
+        validateFirstSeenTicksForCareerRestore(entries, restoreTick);
+        Map<Long, Integer> restored = new HashMap<>();
+        for (CareerInstitutionalCoreOwnerSnapshot.FirstSeenOrderAge entry : entries) {
+            restored.put(entry.orderSequence(), entry.firstSeenTick());
+        }
+        firstSeenTicks.clear();
+        firstSeenTicks.putAll(restored);
+    }
+
     private InstitutionalOpenOrderSnapshot snapshotAt(int tick) {
         InstitutionalOpenOrderSnapshot snapshot = InstitutionalOpenOrderSnapshot.ownedBy(orderBook, owner);
         java.util.Set<Long> activeSequences = new HashSet<>();

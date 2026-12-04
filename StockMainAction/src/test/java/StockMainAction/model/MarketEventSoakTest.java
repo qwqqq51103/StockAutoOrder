@@ -15,12 +15,18 @@ public class MarketEventSoakTest {
             var personal = Order.createLimitBuyOrder(price, 10, model.getUserInvestor());
             var noise = Order.createLimitBuyOrder(price, 10, model.getNoiseTraders().get(0));
             assertTrue(model.getOrderBook().submitBuyOrderResult(personal, model.getStock().getPrice()).accepted());
+            var noiseAccount = noise.getTrader().getAccount();
+            var beforeNoiseOrder = noiseAccount.snapshot();
             assertTrue(model.getOrderBook().submitBuyOrderResult(noise, model.getStock().getPrice()).accepted());
+            var reservedNoiseOrder = noiseAccount.snapshot();
+            assertTrue(reservedNoiseOrder.frozenCashCents() > beforeNoiseOrder.frozenCashCents());
             model.getMarketEvents().request("earnings_miss");
             model.advanceMarketEventState();
             var ids = model.getOrderBook().getBuyOrders().stream().map(Order::getId).toList();
             assertTrue("玩家掛單不可被市場事件撤除", ids.contains(personal.getId()));
             assertFalse("受影響的噪音舊掛單應撤除", ids.contains(noise.getId()));
+            assertEquals(beforeNoiseOrder.frozenCashCents(), noiseAccount.snapshot().frozenCashCents());
+            assertEquals(beforeNoiseOrder.availableCashCents(), noiseAccount.snapshot().availableCashCents());
         }
     }
 

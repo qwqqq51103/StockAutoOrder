@@ -111,6 +111,139 @@ public class AccountLedgerTest {
         assertEquals(secondSellerBefore, secondSeller.snapshot());
     }
 
+    @Test
+    public void careerTradeAuditLinksPreserveSidesAndJournalSequenceAcrossArchive() {
+        Object buyerKey = new Object();
+        Object sellerKey = new Object();
+        AccountLedger buyer = new AccountLedger(1_000, 0, buyerKey);
+        AccountLedger seller = new AccountLedger(0, 10, sellerKey);
+        buyer.enableCareerAuditArchive(buyerKey);
+        seller.enableCareerAuditArchive(sellerKey);
+        assertTrue(buyer.reserveFunds(250));
+        assertTrue(seller.reserveStocks(2));
+
+        AccountLedger.TradeSettlementOutcome outcome = AccountLedger.settleTradesWithOutcome(
+                List.of(new AccountLedger.TradeRequest(
+                        buyer, seller, 250, 200, 2, true, true, 17)));
+
+        assertEquals(AccountLedger.TradeSettlementStatus.SUCCESS, outcome.status());
+        AccountLedger.CareerOwnerState buyerAfterTrade = buyer.captureCareerOwnerState(buyerKey);
+        AccountLedger.CareerOwnerState sellerAfterTrade = seller.captureCareerOwnerState(sellerKey);
+        assertEquals(List.of(new AccountLedger.CareerTradeAuditLink(2, 17,
+                AccountLedger.CareerTradeSide.BUY)), buyerAfterTrade.careerTradeAuditLinks());
+        assertEquals(List.of(new AccountLedger.CareerTradeAuditLink(2, 17,
+                AccountLedger.CareerTradeSide.SELL)), sellerAfterTrade.careerTradeAuditLinks());
+
+        for (int index = 0; index < 1_000; index++) {
+            buyer.addFunds(1);
+            seller.addFunds(1);
+        }
+        AccountLedger.CareerOwnerState buyerArchived = buyer.captureCareerOwnerState(buyerKey);
+        AccountLedger.CareerOwnerState sellerArchived = seller.captureCareerOwnerState(sellerKey);
+        assertEquals(buyerAfterTrade.careerTradeAuditLinks(),
+                buyerArchived.careerTradeAuditLinks());
+        assertEquals(sellerAfterTrade.careerTradeAuditLinks(),
+                sellerArchived.careerTradeAuditLinks());
+        assertEquals(2, buyerArchived.archivedAuditEntries().size());
+        assertEquals(AccountOperation.SETTLE_LIMIT_BUY,
+                buyerArchived.archivedAuditEntries().get(1).operation());
+
+        Object restoredKey = new Object();
+        AccountLedger restoredBuyer = new AccountLedger(0, 0, restoredKey);
+        restoredBuyer.enableCareerAuditArchive(restoredKey);
+        restoredBuyer.restoreState(buyerArchived.accountState(),
+                buyerArchived.auditSequenceHighWater(), buyerArchived.archivedAuditEntries(),
+                buyerArchived.auditEntries(), buyerArchived.careerTradeAuditLinks());
+        assertEquals(buyerArchived, restoredBuyer.captureCareerOwnerState(restoredKey));
+    }
+
+    @Test
+    public void careerSelfTradeKeepsBothSideLinksOnDistinctAuditRows() {
+        Object key = new Object();
+        AccountLedger account = new AccountLedger(1_000, 5, key);
+        account.enableCareerAuditArchive(key);
+        assertTrue(account.reserveFunds(100));
+        assertTrue(account.reserveStocks(1));
+
+        AccountLedger.TradeSettlementOutcome outcome = AccountLedger.settleTradesWithOutcome(
+                List.of(new AccountLedger.TradeRequest(
+                        account, account, 100, 90, 1, true, true, 31)));
+
+        assertEquals(AccountLedger.TradeSettlementStatus.SUCCESS, outcome.status());
+        AccountLedger.CareerOwnerState state = account.captureCareerOwnerState(key);
+        assertEquals(List.of(
+                new AccountLedger.CareerTradeAuditLink(3, 31, AccountLedger.CareerTradeSide.BUY),
+                new AccountLedger.CareerTradeAuditLink(4, 31, AccountLedger.CareerTradeSide.SELL)),
+                state.careerTradeAuditLinks());
+        assertEquals(AccountOperation.SETTLE_LIMIT_BUY, state.auditEntries().get(2).operation());
+        assertEquals(AccountOperation.SETTLE_LIMIT_SELL, state.auditEntries().get(3).operation());
+    }
+
+    @Test
+    public void careerAuditLinkValidationRejectsMismatchedSelfTradeJournalSequence() {
+        Object key = new Object();
+        AccountLedger account = new AccountLedger(1_000, 5, key);
+        account.enableCareerAuditArchive(key);
+        assertTrue(account.reserveFunds(100));
+        assertTrue(account.reserveStocks(1));
+        assertEquals(AccountLedger.TradeSettlementStatus.SUCCESS,
+                AccountLedger.settleTradesWithOutcome(List.of(new AccountLedger.TradeRequest(
+                        account, account, 100, 90, 1, true, true, 31))).status());
+        AccountLedger.CareerOwnerState state = account.captureCareerOwnerState(key);
+        List<AccountLedger.CareerTradeAuditLink> tampered = List.of(
+                new AccountLedger.CareerTradeAuditLink(3, 31, AccountLedger.CareerTradeSide.BUY),
+                new AccountLedger.CareerTradeAuditLink(4, 32, AccountLedger.CareerTradeSide.SELL));
+
+        assertIllegalArgument(() -> AccountLedger.validateCareerTradeAuditLinks(
+                state.auditSequenceHighWater(), state.archivedAuditEntries(),
+                state.auditEntries(), tampered));
+    }
+
+    @Test
+    public void careerAuditLinkValidationRejectsDecreasingJournalSequences() {
+        Object buyerKey = new Object();
+        Object firstSellerKey = new Object();
+        Object secondSellerKey = new Object();
+        AccountLedger buyer = new AccountLedger(1_000, 0, buyerKey);
+        AccountLedger firstSeller = new AccountLedger(0, 5, firstSellerKey);
+        AccountLedger secondSeller = new AccountLedger(0, 5, secondSellerKey);
+        buyer.enableCareerAuditArchive(buyerKey);
+        firstSeller.enableCareerAuditArchive(firstSellerKey);
+        secondSeller.enableCareerAuditArchive(secondSellerKey);
+        assertTrue(buyer.reserveFunds(100));
+        assertTrue(firstSeller.reserveStocks(1));
+        assertEquals(AccountLedger.TradeSettlementStatus.SUCCESS,
+                AccountLedger.settleTradesWithOutcome(List.of(new AccountLedger.TradeRequest(
+                        buyer, firstSeller, 100, 90, 1, true, true, 31))).status());
+        assertTrue(buyer.reserveFunds(100));
+        assertTrue(secondSeller.reserveStocks(1));
+        assertEquals(AccountLedger.TradeSettlementStatus.SUCCESS,
+                AccountLedger.settleTradesWithOutcome(List.of(new AccountLedger.TradeRequest(
+                        buyer, secondSeller, 100, 90, 1, true, true, 32))).status());
+
+        AccountLedger.CareerOwnerState state = buyer.captureCareerOwnerState(buyerKey);
+        List<AccountLedger.CareerTradeAuditLink> decreasing = List.of(
+                new AccountLedger.CareerTradeAuditLink(2, 32, AccountLedger.CareerTradeSide.BUY),
+                new AccountLedger.CareerTradeAuditLink(4, 31, AccountLedger.CareerTradeSide.BUY));
+
+        assertIllegalArgument(() -> AccountLedger.validateCareerTradeAuditLinks(
+                state.auditSequenceHighWater(), state.archivedAuditEntries(),
+                state.auditEntries(), decreasing));
+    }
+
+    @Test
+    public void careerAuditLinkValidationRejectsFailedSettlementRows() {
+        AccountSnapshot unchanged = new AccountSnapshot(10_000, 0, 10, 0);
+        AccountMutationResult failedSettlement = new AccountMutationResult(
+                1, AccountOperation.SETTLE_MARKET_BUY, false, "not committed",
+                unchanged, unchanged);
+
+        assertIllegalArgument(() -> AccountLedger.validateCareerTradeAuditLinks(
+                1, List.of(), List.of(failedSettlement), List.of(
+                        new AccountLedger.CareerTradeAuditLink(
+                                1, 1, AccountLedger.CareerTradeSide.BUY))));
+    }
+
     private static void assertIllegalArgument(Runnable action) {
         try {
             action.run();

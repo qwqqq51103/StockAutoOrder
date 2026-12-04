@@ -1,5 +1,6 @@
 package StockMainAction.model.agent;
 
+import StockMainAction.model.CareerKevinCadenceSupportOwnerSnapshot;
 import StockMainAction.model.bot.BotDecision;
 import StockMainAction.model.bot.MarketSnapshot;
 import StockMainAction.model.strategy.ExecutionProposal;
@@ -276,6 +277,59 @@ public final class KevinCadencePolicy {
 
     public synchronized long sourceSkippedByTradeCooldown() {
         return sourceSkippedByTradeCooldown;
+    }
+
+    synchronized CareerKevinCadenceSupportOwnerSnapshot.CadencePolicyState
+            captureCareerKevinCadencePolicyState() {
+        return new CareerKevinCadenceSupportOwnerSnapshot.CadencePolicyState(
+                new CareerKevinCadenceSupportOwnerSnapshot.ProfileState(profile.enabled(),
+                        profile.tacticalRecheckIntervalTicks(), profile.tradeCooldownTicks(),
+                        profile.rejectionBackoffTicks()),
+                currentGoalId, recheckNotBeforeTick, tradeCooldownUntilTick,
+                rejectionBackoffUntilTick, lastFingerprintClass, lastFingerprintHash,
+                lastCadenceReason, lastSourceEvaluationTick, sourceEvaluations,
+                sourceSkippedByCadence, sourceSkippedByTradeCooldown,
+                copyEvaluation(lastEvaluation));
+    }
+
+    synchronized void restoreCareerCadencePolicyState(
+            CareerKevinCadenceSupportOwnerSnapshot.CadencePolicyState restored) {
+        Objects.requireNonNull(restored, "restored");
+        CareerKevinCadenceSupportOwnerSnapshot.ProfileState restoredProfile =
+                restored.profile();
+        profile = new KevinCadenceProfile(restoredProfile.enabled(),
+                restoredProfile.tacticalRecheckIntervalTicks(),
+                restoredProfile.tradeCooldownTicks(), restoredProfile.rejectionBackoffTicks());
+        currentGoalId = restored.currentGoalId();
+        recheckNotBeforeTick = restored.recheckNotBeforeTick();
+        tradeCooldownUntilTick = restored.tradeCooldownUntilTick();
+        rejectionBackoffUntilTick = restored.rejectionBackoffUntilTick();
+        lastFingerprintClass = restored.lastFingerprintClass();
+        lastFingerprintHash = restored.lastFingerprintHash();
+        lastCadenceReason = restored.lastCadenceReason();
+        lastSourceEvaluationTick = restored.lastSourceEvaluationTick();
+        sourceEvaluations = restored.sourceEvaluations();
+        sourceSkippedByCadence = restored.sourceSkippedByCadence();
+        sourceSkippedByTradeCooldown = restored.sourceSkippedByTradeCooldown();
+        lastEvaluation = restoreEvaluation(restored.lastEvaluation());
+    }
+
+    private static Evaluation restoreEvaluation(
+            CareerKevinCadenceSupportOwnerSnapshot.EvaluationState restored) {
+        return restored == null ? null : new Evaluation(restored.gate(),
+                restored.sourceAllowed(), restored.riskOwned(), restored.tick(),
+                restored.goalId(), restored.recheckNotBeforeTick(),
+                restored.tradeCooldownUntilTick(), restored.rejectionBackoffUntilTick(),
+                restored.fingerprintClass(), restored.fingerprintHash(), restored.reasonCode());
+    }
+
+    private static CareerKevinCadenceSupportOwnerSnapshot.EvaluationState copyEvaluation(
+            Evaluation value) {
+        return value == null ? null : new CareerKevinCadenceSupportOwnerSnapshot.EvaluationState(
+                value.gate(), value.sourceAllowed(), value.riskOwned(), value.tick(),
+                value.goalId(), value.recheckNotBeforeTick(), value.tradeCooldownUntilTick(),
+                value.rejectionBackoffUntilTick(), value.fingerprintClass(),
+                value.fingerprintHash(), value.reasonCode());
     }
 
     /** Clears all state for a Goal/mode reset. */

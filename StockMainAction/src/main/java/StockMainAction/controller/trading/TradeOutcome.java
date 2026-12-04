@@ -9,5 +9,9 @@ public record TradeOutcome(
         String orderId,
         String reason) {
 
-    public boolean successful() { return status != TradeOutcomeStatus.REJECTED; }
+    public boolean successful() {
+        return status == TradeOutcomeStatus.SUBMITTED
+                || status == TradeOutcomeStatus.FILLED
+                || status == TradeOutcomeStatus.PARTIALLY_FILLED;
+    }
 }

@@ -2,6 +2,7 @@ package StockMainAction.controller;
 
 import StockMainAction.MatchingEnginePanel;
 import StockMainAction.model.StockMarketModel;
+import StockMainAction.model.PlayerTradeFill;
 import StockMainAction.model.core.MatchingMode;
 import StockMainAction.model.core.OrderBook;
 import StockMainAction.model.core.Order;
@@ -13,6 +14,7 @@ import StockMainAction.model.game.GameSettings;
 import StockMainAction.model.game.RiskOrder;
 import StockMainAction.model.game.RiskOrderManager;
 import StockMainAction.model.game.SimulationSpeed;
+import StockMainAction.model.account.PlayerAccountFacts;
 import StockMainAction.view.ControlView;
 import StockMainAction.view.components.PriceAlertPanel;
 import StockMainAction.view.components.QuickTradePanel;
@@ -25,7 +27,11 @@ import StockMainAction.view.components.GameDashboardPanel;
 import StockMainAction.model.core.PersonalStatistics;
 import StockMainAction.model.core.QuickTradeConfig;
 import StockMainAction.model.core.Transaction;
+import StockMainAction.model.intelligence.FactAvailability;
+import StockMainAction.model.intelligence.PublicMarketOrderBookFacts;
+import StockMainAction.model.intelligence.PublicMarketTradeFacts;
 import StockMainAction.model.core.ExecutionResult;
+import StockMainAction.model.core.OrderSide;
 import StockMainAction.model.core.TradeExecuted;
 import StockMainAction.model.core.TradeExecutedListener;
 import StockMainAction.controller.trading.PersonalTradeCoordinator;
@@ -35,8 +41,19 @@ import StockMainAction.service.MarketInterventionService;
 import StockMainAction.model.user.UserAccount;
 import StockMainAction.view.TransactionHistoryViewer;
 import StockMainAction.view.components.RiskControlPanel;
+import StockMainAction.persistence.session.GameSessionRuntime;
+import StockMainAction.persistence.session.SessionGeneration;
+import StockMainAction.persistence.codec.GameSessionSaveCodec;
+import StockMainAction.persistence.repository.LazyFileGameSaveRepository;
+import StockMainAction.persistence.service.GameSessionPersistenceService;
+import StockMainAction.application.formal.FormalTradingCommandGateway;
+import StockMainAction.application.formal.FormalTradingQueryFacade;
+import StockMainAction.application.formal.FormalTradingSaveFacade;
+import StockMainAction.application.formal.PlayerAccountSnapshot;
 import java.awt.Dimension;
 import java.awt.Font;
+import java.nio.file.Path;
+import java.time.Clock;
 
 import javax.swing.*;
 import java.awt.event.WindowAdapter;
@@ -65,6 +82,11 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
     private QuickTradeManager quickTradeManager;
     private final PersonalTradeCoordinator tradeCoordinator;
     private final MarketInterventionService interventionService;
+    private final GameSessionRuntime sessionRuntime;
+    private final GameSessionPersistenceService formalPersistence;
+    private final FormalTradingQueryFacade formalQueryFacade;
+    private final FormalTradingCommandGateway formalCommandGateway;
+    private final FormalTradingSaveFacade formalSaveFacade;
     private final CompetitionTracker competitionTracker;
     private String lastDisplayedMarketEvent = "";
     private final RiskOrderManager riskOrderManager;
@@ -72,8 +94,27 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
     private volatile List<CompetitionStanding> latestStandings = List.of();
     private String latestScenarioEventText = "尚無事件";
     private final TradeExecutedListener personalTradeListener = this::recordPersonalTrade;
-    private final StockMarketModel.TransactionListener tapeTransactionListener = this::forwardTransactionToTape;
+    private volatile GameSessionRuntime.CareerPlayerTradeSubscription careerPlayerTradeSubscription;
+    private final StockMarketModel.PublicMarketTradeListener tapeTradeListener = this::forwardPublicTradeToTape;
+
+    static GameSessionPersistenceService createFormalPersistence(
+            GameSessionRuntime runtime, Path saveDirectory, Clock clock) {
+        return new GameSessionPersistenceService(runtime, new GameSessionSaveCodec(),
+                new LazyFileGameSaveRepository(saveDirectory), clock);
+    }
+
+    private static GameSessionRuntime createControllerRuntime(StockMarketModel model) {
+        StockMarketModel candidate = java.util.Objects.requireNonNull(model, "model");
+        if (candidate.isCareerInformationRestricted()) {
+            throw new IllegalStateException(
+                    "StockMarketController does not support Career model injection");
+        }
+        return new GameSessionRuntime(candidate);
+    }
+
+    private final GameSessionRuntime.SessionListener sessionListener = this::onSessionPublished;
     private final AtomicBoolean closed = new AtomicBoolean();
+    private final AtomicBoolean careerStatisticsIncompleteReported = new AtomicBoolean();
 
     // 初始資金配置（用於損益計算）—統一由模型提供
     public final double initialRetailCash;
@@ -84,20 +125,38 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
      * 構造函數（修正版）
      */
     public StockMarketController(StockMarketModel model, MainView mainView, ControlView controlView) {
-        this(model, mainView, controlView,
+        this(createControllerRuntime(model), mainView, controlView,
                 new GameSettings(0L, GameMode.BEGINNER, SimulationSpeed.NORMAL));
     }
 
     public StockMarketController(StockMarketModel model, MainView mainView, ControlView controlView,
             GameSettings gameSettings) {
+        this(createControllerRuntime(model), mainView, controlView, gameSettings);
+    }
+
+    public StockMarketController(GameSessionRuntime sessionRuntime, MainView mainView,
+            ControlView controlView, GameSettings gameSettings) {
+        this.sessionRuntime = java.util.Objects.requireNonNull(sessionRuntime, "sessionRuntime");
+        StockMarketModel model = sessionRuntime.currentModel();
         this.model = model;
         this.mainView = mainView;
         this.controlView = controlView;
         this.gameSettings = gameSettings == null
                 ? new GameSettings(0L, GameMode.BEGINNER, SimulationSpeed.NORMAL)
                 : gameSettings;
-        this.tradeCoordinator = new PersonalTradeCoordinator(model);
-        this.interventionService = new MarketInterventionService(model);
+        if (sessionRuntime.isCurrentSessionNewsSandbox()) {
+            this.gameSettings = this.gameSettings.withMode(GameMode.SANDBOX);
+        }
+        this.tradeCoordinator = new PersonalTradeCoordinator(sessionRuntime);
+        this.interventionService = new MarketInterventionService(sessionRuntime);
+        Path saveDirectory = Path.of(System.getProperty("user.home", "."),
+                ".stock-main-action", "saves");
+        this.formalPersistence = createFormalPersistence(
+                sessionRuntime, saveDirectory, Clock.systemUTC());
+        this.formalQueryFacade = new FormalTradingQueryFacade(sessionRuntime);
+        this.formalCommandGateway = new FormalTradingCommandGateway(
+                sessionRuntime, formalPersistence);
+        this.formalSaveFacade = new FormalTradingSaveFacade(formalPersistence);
         this.competitionTracker = new CompetitionTracker();
         this.riskOrderManager = new RiskOrderManager();
         this.controlView.setPerformanceModeListener(this.mainView::applyPerfMode);
@@ -105,8 +164,18 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
         // 將模型注入主視圖，供工具列事件直接呼叫模型參數
         try {
             this.mainView.setModel(model);
+            this.mainView.installProductionTradingDesktop(sessionRuntime,
+                    formalQueryFacade, formalCommandGateway, formalSaveFacade);
         } catch (Throwable t) {
             logger.warn("mainView.setModel 初始化失敗（不影響主流程）：" + t.getMessage(), "CONTROLLER_INIT");
+            // Keep the pre-promotion formal screen as an explicit compatibility
+            // fallback if the promoted composition cannot be constructed.
+            try {
+                this.mainView.installFormalTradingScreen(formalQueryFacade, formalCommandGateway);
+            } catch (Throwable fallbackFailure) {
+                logger.error("正式交易畫面 fallback 初始化失敗："
+                        + fallbackFailure.getMessage(), "CONTROLLER_INIT");
+            }
         }
 
         //修正：只初始化一次 PriceAlertManager
@@ -133,14 +202,23 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
 
         // 安全地初始化個人統計管理器；失敗時保持 Optional.empty()，後續呼叫一律透過 ifPresent/map
         try {
-            UserAccount userAccount = model.getUserInvestor().getAccount();
-            this.personalStatsMgr = Optional.of(new PersonalStatisticsManager(userAccount, initialPersonalCash));
+            if (model.isCareerSession()) {
+                this.personalStatsMgr = Optional.of(
+                        PersonalStatisticsManager.fromPlayerAccountFacts(
+                                this::currentPlayerAccountFacts, initialPersonalCash));
+            } else {
+                UserAccount userAccount = model.getUserInvestor().getAccount();
+                this.personalStatsMgr = Optional.of(
+                        new PersonalStatisticsManager(userAccount, initialPersonalCash));
+            }
             logger.info("個人統計管理器初始化成功", "CONTROLLER_INIT");
         } catch (Exception e) {
             logger.error("初始化個人統計管理器失敗: " + e.getMessage(), "CONTROLLER_INIT");
         }
 
-        if (model.getOrderBook() != null) {
+        if (model.isCareerSession()) {
+            bindCareerPlayerTradeStatistics(sessionRuntime.currentGeneration());
+        } else if (model.getOrderBook() != null) {
             model.getOrderBook().addTradeExecutedListener(personalTradeListener);
         }
 
@@ -148,10 +226,11 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
         model.addModelListener(this);
         // 註冊成交逐筆監聽：即時推給 OrderBookView/主視窗 Tape
         try {
-            model.addTransactionListener(tapeTransactionListener);
+            model.addPublicMarketTradeListener(tapeTradeListener);
         } catch (Throwable tt) {
-            logger.warn("addTransactionListener 註冊失敗：" + tt.getMessage(), "CONTROLLER_INIT");
+            logger.warn("addPublicMarketTradeListener 註冊失敗：" + tt.getMessage(), "CONTROLLER_INIT");
         }
+        sessionRuntime.addSessionListener(sessionListener);
 
         // 初始化按鈕事件
         initializeButtonActions();
@@ -160,9 +239,7 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
         mainView.addWindowListener(new WindowAdapter() {
             @Override
             public void windowClosing(WindowEvent e) {
-                close();
-                mainView.dispose();
-                System.exit(0);
+                requestApplicationClose();
             }
         });
 
@@ -180,13 +257,16 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
                     String phase = (String) controlView.getMainForcePhaseCombo().getSelectedItem();
                     boolean lock = controlView.getMainForceLockCheck().isSelected();
                     Integer interval = controlView.getMainForceReplaceIntervalOrNull();
-                    if (model.getMainForce() != null) {
-                        model.getMainForce().setManualPhase(phase, lock);
-                        if (interval != null) {
-                            model.getMainForce().setReplaceIntervalTicks(interval);
+                    sessionRuntime.withCurrentSession(current -> {
+                        if (current.getMainForce() != null) {
+                            current.getMainForce().setManualPhase(phase, lock);
+                            if (interval != null) {
+                                current.getMainForce().setReplaceIntervalTicks(interval);
+                            }
                         }
-                        logger.info("主力手動階段套用：phase=" + phase + ", lock=" + lock, "MAIN_FORCE_PANEL");
-                    }
+                        return null;
+                    });
+                    logger.info("主力手動階段套用：phase=" + phase + ", lock=" + lock, "MAIN_FORCE_PANEL");
                 } catch (Exception ex) {
                     logger.error("套用主力手動階段失敗：" + ex.getMessage(), "MAIN_FORCE_PANEL");
                 }
@@ -235,11 +315,17 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
             @Override
             public void onAiSettingsChanged(boolean enabled, int eliteBotCount) {
                 gameSettings = gameSettings.withAiOpponents(enabled, eliteBotCount);
-                model.configureEliteBots(enabled, eliteBotCount);
+                sessionRuntime.withCurrentSession(current -> {
+                    current.configureEliteBots(enabled, eliteBotCount);
+                    return null;
+                });
                 updateCompetition();
             }
         });
-        model.configureEliteBots(gameSettings.isAiApiEnabled(), gameSettings.getEliteBotCount());
+        sessionRuntime.withCurrentSession(current -> {
+            current.configureEliteBots(gameSettings.isAiApiEnabled(), gameSettings.getEliteBotCount());
+            return null;
+        });
         applyGameMode(gameSettings.getMode());
         applySimulationSpeed(gameSettings.getSpeed());
         updateCompetition();
@@ -271,7 +357,7 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
             double trailingPct, boolean oco) {
         try {
             double price = model.getStock().getPrice();
-            int holdings = model.getUserInvestor().getAccount().getStockInventory();
+            int holdings = currentPlayerAccountSnapshot().account().availableStocks();
             RiskOrder order = riskOrderManager.addBracketOrder(price, holdings, quantity,
                     stopLossPct, takeProfitPct, trailingPct, oco);
             updateRiskPanel();
@@ -282,10 +368,7 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
     }
 
     private void evaluateRiskOrders(double price) {
-        if (model.getUserInvestor() == null || model.getUserInvestor().getAccount() == null) {
-            return;
-        }
-        int holdings = model.getUserInvestor().getAccount().getStockInventory();
+        int holdings = currentPlayerAccountSnapshot().account().availableStocks();
         List<RiskOrder.Trigger> triggers = riskOrderManager.evaluate(price, holdings);
         for (RiskOrder.Trigger trigger : triggers) {
             TradeOutcome result = tradeCoordinator.marketSell(trigger.quantity());
@@ -306,10 +389,10 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
 
     private void updateRiskPanel() {
         RiskControlPanel panel = controlView.getRiskControlPanel();
-        if (panel == null || model.getStock() == null || model.getUserInvestor() == null) {
+        if (panel == null || model.getStock() == null) {
             return;
         }
-        int holdings = model.getUserInvestor().getAccount().getStockInventory();
+        int holdings = currentPlayerAccountSnapshot().account().availableStocks();
         panel.updateMarketState(model.getStock().getPrice(), holdings);
         panel.updateOrders(riskOrderManager.snapshot());
     }
@@ -317,6 +400,12 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
     private void applyGameMode(GameMode mode) {
         if (mode == null) {
             mode = GameMode.BEGINNER;
+        }
+        boolean newsSandbox = sessionRuntime.isCurrentSessionNewsSandbox();
+        if (newsSandbox && mode != GameMode.SANDBOX) {
+            GameDashboardPanel panel = controlView.getGameDashboardPanel();
+            if (panel != null) panel.applySettings(gameSettings);
+            return;
         }
         gameSettings = gameSettings.withMode(mode);
         controlView.setSandboxToolsVisible(mode.isSandboxToolsEnabled());
@@ -341,40 +430,66 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
     }
 
     private void configureAiDifficulty(GameMode mode) {
+        StockMarketModel.RetailStrategyConfig strategyConfig;
+        int eventChance;
+        int eventDuration;
+        int eventImpact;
+        String eventType;
         switch (mode) {
             case BEGINNER -> {
-                model.setEventParams(80, 4, 70, "一般");
-                model.setRetailStrategyConfig(new StockMarketModel.RetailStrategyConfig(
+                eventChance = 80;
+                eventDuration = 4;
+                eventImpact = 70;
+                eventType = "一般";
+                strategyConfig = new StockMarketModel.RetailStrategyConfig(
                         StockMarketModel.RetailLogicModel.CONSERVATIVE,
-                        0.02, 3.0, 0.006, 28.0, 72.0, 0.24, 0.025, 5, 15));
+                        0.02, 3.0, 0.006, 28.0, 72.0, 0.24, 0.025, 5, 15);
             }
             case PRO -> {
-                model.setEventParams(55, 3, 62, "新聞");
-                model.setRetailStrategyConfig(new StockMarketModel.RetailStrategyConfig(
+                eventChance = 55;
+                eventDuration = 3;
+                eventImpact = 62;
+                eventType = "新聞";
+                strategyConfig = new StockMarketModel.RetailStrategyConfig(
                         StockMarketModel.RetailLogicModel.MIXED,
-                        0.04, 7.0, 0.010, 30.0, 70.0, 0.18, 0.02, 2, 8));
+                        0.04, 7.0, 0.010, 30.0, 70.0, 0.18, 0.02, 2, 8);
             }
             case SANDBOX -> {
-                model.setEventParams(60, 3, 65, "一般");
-                model.setRetailStrategyConfig(StockMarketModel.RetailStrategyConfig.defaults());
+                eventChance = 60;
+                eventDuration = 3;
+                eventImpact = 65;
+                eventType = "一般";
+                strategyConfig = StockMarketModel.RetailStrategyConfig.defaults();
             }
+            default -> throw new IllegalStateException("unsupported game mode: " + mode);
         }
+        final int selectedEventChance = eventChance;
+        final int selectedEventDuration = eventDuration;
+        final int selectedEventImpact = eventImpact;
+        final String selectedEventType = eventType;
+        final StockMarketModel.RetailStrategyConfig selectedConfig = strategyConfig;
+        sessionRuntime.withCurrentSession(current -> {
+            current.setEventParams(selectedEventChance, selectedEventDuration,
+                    selectedEventImpact, selectedEventType);
+            current.setRetailStrategyConfig(selectedConfig);
+            return null;
+        });
     }
 
     private void applySimulationSpeed(SimulationSpeed speed) {
         if (speed == null) {
             speed = SimulationSpeed.NORMAL;
         }
-        boolean wasRunning = model.isRunning();
+        boolean wasRunning = sessionRuntime.isRunning();
         gameSettings = gameSettings.withSpeed(speed);
         syncMainGameHeader();
         if (speed.isPaused()) {
-            model.stopAutoPriceFluctuation();
+            sessionRuntime.stopAutoPriceFluctuation();
             controlView.getStopButton().setText("繼續");
         } else {
-            model.setSimulationPeriodMillis(speed.getPeriodMillis());
+            sessionRuntime.setSimulationPeriodMillis(speed.getPeriodMillis());
             if (wasRunning) {
-                model.startAutoPriceFluctuation();
+                sessionRuntime.startAutoPriceFluctuation();
             }
             controlView.getStopButton().setText("停止");
         }
@@ -393,18 +508,27 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
     }
 
     private void updateCompetition() {
+        StockMarketModel callbackModel = model;
         GameDashboardPanel panel = controlView.getGameDashboardPanel();
-        if (panel == null) {
+        if (panel == null || callbackModel == null) {
             return;
         }
-        latestStandings = competitionTracker.update(model.getTraderSnapshots());
-        panel.updateCompetition(latestStandings, model.getEliteAiStatus());
+        if (callbackModel.isCareerInformationRestricted()) {
+            return;
+        }
+        latestStandings = competitionTracker.update(callbackModel.getTraderSnapshots());
+        panel.updateCompetition(latestStandings, callbackModel.getEliteAiStatus());
         syncMainGameHeader();
     }
 
     private void maybeTriggerScenarioEvent() {
         GameDashboardPanel panel = controlView.getGameDashboardPanel();
         var engine = model.getMarketEvents();
+        if (engine == null) {
+            latestScenarioEventText = "";
+            syncMainGameHeader();
+            return;
+        }
         latestScenarioEventText = engine.status();
         var history = engine.history();
         String text = history.isEmpty() ? "" : history.get(history.size() - 1);
@@ -423,8 +547,8 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
     private void initializeButtonActions() {
         // 停止按鈕事件
         controlView.getStopButton().addActionListener(e -> {
-            if (model.isRunning()) {
-                model.stopAutoPriceFluctuation();
+            if (sessionRuntime.isRunning()) {
+                sessionRuntime.stopAutoPriceFluctuation();
                 controlView.getStopButton().setText("繼續");
                 mainView.appendToInfoArea("模擬已暫停。");
                 // 禁用快捷交易
@@ -436,7 +560,7 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
                     mainView.appendToInfoArea("目前速度設定為暫停，請先在「遊戲進度」切換速度。");
                     return;
                 }
-                model.startAutoPriceFluctuation();
+                sessionRuntime.startAutoPriceFluctuation();
                 controlView.getStopButton().setText("暫停");
                 mainView.appendToInfoArea("模擬已繼續。");
                 // 啟用快捷交易
@@ -501,32 +625,78 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
         }
     }
 
-    private void forwardTransactionToTape(Transaction transaction) {
-        mainView.recordInOutTransaction(transaction);
+    private void forwardPublicTradeToTape(PublicMarketTradeFacts.TradeSample trade) {
+        mainView.recordInOutTrade(trade.buyerInitiated(), trade.volume());
+        mainView.refreshFormalTradingScreen();
+        boolean career = model.isCareerSession();
+        double bestBid = career ? 0.0 : trade.price();
+        double bestAsk = career ? 0.0 : trade.price();
+        boolean slippageAvailable = !career;
         try {
-            OrderBook orderBook = model.getOrderBook();
-            double bestBid = transaction.getPrice();
-            double bestAsk = transaction.getPrice();
-            if (orderBook != null) {
-                java.util.List<Order> buyOrders = orderBook.getTopBuyOrders(1);
-                java.util.List<Order> sellOrders = orderBook.getTopSellOrders(1);
-                if (buyOrders != null && !buyOrders.isEmpty()) bestBid = buyOrders.get(0).getPrice();
-                if (sellOrders != null && !sellOrders.isEmpty()) bestAsk = sellOrders.get(0).getPrice();
+            PublicMarketOrderBookFacts book = model.capturePublicMarketOrderBookFacts();
+            if (book.bids().availability() == FactAvailability.AVAILABLE
+                    && book.bids().bestPrice() > 0) {
+                bestBid = book.bids().bestPrice();
             }
-            mainView.pushTapeTrade(transaction.isBuyerInitiated(), transaction.getPrice(),
-                    transaction.getVolume(), bestBid, bestAsk);
+            if (book.asks().availability() == FactAvailability.AVAILABLE
+                    && book.asks().bestPrice() > 0) {
+                bestAsk = book.asks().bestPrice();
+            }
+            boolean requiredQuoteAvailable = trade.buyerInitiated()
+                    ? book.asks().availability() == FactAvailability.AVAILABLE && bestAsk > 0
+                    : book.bids().availability() == FactAvailability.AVAILABLE && bestBid > 0;
+            slippageAvailable = career ? requiredQuoteAvailable : true;
         } catch (RuntimeException failure) {
-            logger.debugThrottled("逐筆成交 UI 更新失敗：" + failure.getMessage(),
+            slippageAvailable = !career;
+            String detail = career ? failure.getClass().getSimpleName() : failure.getMessage();
+            logger.debugThrottled("逐筆成交 UI 更新失敗：" + detail,
                     "UI_UPDATE", "tape-trade", 60_000);
+        }
+        mainView.pushTapeTrade(trade.buyerInitiated(), trade.price(),
+                trade.volume(), bestBid, bestAsk, slippageAvailable);
+    }
+
+    private void onSessionPublished(StockMarketModel oldSession, StockMarketModel newSession,
+            SessionGeneration generation) {
+        if (closed.get()) return;
+        try {
+            oldSession.removeModelListener(this);
+            oldSession.removePublicMarketTradeListener(tapeTradeListener);
+            if (careerPlayerTradeSubscription != null) {
+                careerPlayerTradeSubscription.close();
+                careerPlayerTradeSubscription = null;
+            } else if (!oldSession.isCareerSession() && oldSession.getOrderBook() != null) {
+                oldSession.getOrderBook().removeTradeExecutedListener(personalTradeListener);
+            }
+            newSession.addModelListener(this);
+            newSession.addPublicMarketTradeListener(tapeTradeListener);
+            if (newSession.isCareerSession()) {
+                bindCareerPlayerTradeStatistics(generation);
+            } else if (newSession.getOrderBook() != null) {
+                newSession.getOrderBook().addTradeExecutedListener(personalTradeListener);
+            }
+            model = newSession;
+            mainView.setModel(newSession);
+            mainView.rebindFormalTradingScreen();
+            mainView.refreshFormalTradingScreen();
+            logger.info("Session publish 已切換至 generation " + generation.value(), "SESSION_PUBLISH");
+        } catch (RuntimeException exception) {
+            // Publish is already committed; UI rebinding cannot roll back B.
+            logger.warn("Session publish 後 UI listener rebinding 失敗："
+                    + exception.getMessage(), "SESSION_PUBLISH");
         }
     }
 
     public void close() {
         if (!closed.compareAndSet(false, true)) return;
         interventionService.close();
+        sessionRuntime.removeSessionListener(sessionListener);
         model.removeModelListener(this);
-        model.removeTransactionListener(tapeTransactionListener);
-        if (model.getOrderBook() != null) {
+        model.removePublicMarketTradeListener(tapeTradeListener);
+        if (careerPlayerTradeSubscription != null) {
+            careerPlayerTradeSubscription.close();
+            careerPlayerTradeSubscription = null;
+        } else if (!model.isCareerSession() && model.getOrderBook() != null) {
             model.getOrderBook().removeTradeExecutedListener(personalTradeListener);
         }
         if (orderViewer != null) orderViewer.dispose();
@@ -534,7 +704,41 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
         orderViewer = null;
         transactionHistoryViewer = null;
         controlView.dispose();
-        model.close();
+        sessionRuntime.close();
+    }
+
+    private void bindCareerPlayerTradeStatistics(SessionGeneration generation) {
+        GameSessionRuntime.CareerPlayerTradeSubscription subscription = sessionRuntime
+                .subscribeCareerPlayerTradeStatistics(generation,
+                        this::recordCareerPersonalTrade);
+        careerPlayerTradeSubscription = subscription;
+        personalStatsMgr.ifPresent(manager ->
+                manager.bindTradeFeedStatus(subscription::mayBeIncomplete));
+    }
+
+    private void requestApplicationClose() {
+        StockMainAction.application.research.PlayerResearchDiscardToken token =
+                sessionRuntime.researchDiscardToken();
+        boolean hasResearchDraft = mainView.hasUnsubmittedPlayerResearchDraft();
+        String warning = (token.hasResearch()
+                ? "目前場次的研究假設與筆記不包含在存檔中，關閉後會遺失。\n" : "")
+                + (hasResearchDraft ? "尚未儲存的研究表單內容也會遺失。\n" : "");
+        if ((token.hasResearch() || hasResearchDraft)
+                && JOptionPane.showConfirmDialog(mainView,
+                        warning + "確定關閉遊戲嗎？",
+                        "關閉遊戲", JOptionPane.YES_NO_OPTION,
+                        JOptionPane.WARNING_MESSAGE) != JOptionPane.YES_OPTION) {
+            return;
+        }
+        if (!sessionRuntime.closeIfResearchUnchanged(token)) {
+            JOptionPane.showMessageDialog(mainView,
+                    "確認期間研究內容已更新，遊戲尚未關閉。請重新確認。",
+                    "研究已更新", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        close();
+        mainView.dispose();
+        System.exit(0);
     }
 
     private static void showAndFocus(JFrame window) {
@@ -598,7 +802,9 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
             }
 
             double totalCost = limitPrice * quantity;
-            if (model.getUserInvestor().getAccount().getAvailableFunds() < totalCost) {
+            double availableFunds = currentPlayerAccountSnapshot().account()
+                    .availableCashCents() / 100.0;
+            if (availableFunds < totalCost) {
                 mainView.showErrorMessage("資金不足以購買 " + quantity + " 股。", "錯誤");
                 return;
             }
@@ -643,7 +849,7 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
                 return;
             }
 
-            if (model.getUserInvestor().getAccount().getStockInventory() < quantity) {
+            if (currentPlayerAccountSnapshot().account().availableStocks() < quantity) {
                 mainView.showErrorMessage("持股不足以賣出 " + quantity + " 股。", "錯誤");
                 return;
             }
@@ -736,7 +942,7 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
         int confirm = mainView.showConfirmDialog("確定要取消所有掛單嗎？", "確認取消訂單", JOptionPane.YES_NO_OPTION);
 
         if (confirm == JOptionPane.YES_OPTION) {
-            model.cancelAllOrders();
+            sessionRuntime.cancelAllOrders();
             mainView.appendToInfoArea("所有訂單已取消。");
         }
     }
@@ -749,7 +955,7 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
             controlView.getStopButton().setText("繼續");
             return;
         }
-        model.startAutoPriceFluctuation();
+        sessionRuntime.startAutoPriceFluctuation();
     }
 
     // 已移除自動開啟日誌視窗的方法
@@ -757,6 +963,7 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
     // ======== 模型事件監聽器方法 ========
     @Override
     public void onPriceChanged(double price, double sma) {
+        mainView.refreshFormalTradingScreen();
         mainView.updatePriceChart(model.getTimeStep(), price, sma);
         updatePrice(price);
 
@@ -782,35 +989,40 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
 
     @Override
     public void onTechnicalIndicatorsUpdated(double volatility, double rsi, double wap) {
-        mainView.updateTechnicalIndicators(model.getTimeStep(), volatility, rsi, wap);
+        StockMarketModel callbackModel = model;
+        mainView.refreshFormalTradingScreen();
+        mainView.updateTechnicalIndicators(callbackModel.getTimeStep(), volatility, rsi, wap);
 
         // 統計表格與損益圖不需要每 tick 全量重建。
-        if (model.getTimeStep() % 5 != 0) {
+        if (callbackModel.getTimeStep() % 5 != 0) {
+            return;
+        }
+        if (callbackModel.isCareerInformationRestricted()) {
             return;
         }
         // 同時更新損益圖表
         mainView.updateProfitChart(
-                model.getAverageRetailCash(),
-                model.getAverageRetailStocks(),
-                model.getStock().getPrice(),
+                callbackModel.getAverageRetailCash(),
+                callbackModel.getAverageRetailStocks(),
+                callbackModel.getStock().getPrice(),
                 initialRetailCash,
-                model.getMainForce().getAccount().getAvailableFunds(),
-                model.getMainForce().getAccount().getStockInventory(),
+                callbackModel.getMainForce().getAccount().getAvailableFunds(),
+                callbackModel.getMainForce().getAccount().getStockInventory(),
                 initialMainForceCash
         );
 
         // 同步更新：散戶資訊表與散戶損益圖
-        java.util.List<StockMainAction.model.RetailInvestorAI> investors = model.getRetailInvestors();
+        java.util.List<StockMainAction.model.RetailInvestorAI> investors = callbackModel.getRetailInvestors();
         if (investors != null && !investors.isEmpty()) {
-            mainView.updateRetailInfoTable(investors, model.getStock().getPrice());
-            mainView.updateRetailProfitChart(investors, model.getStock().getPrice(), model.getInitialRetailCash());
+            mainView.updateRetailInfoTable(investors, callbackModel.getStock().getPrice());
+            mainView.updateRetailProfitChart(investors, callbackModel.getStock().getPrice(), callbackModel.getInitialRetailCash());
         }
 
         // 新增：更新「市場參與者」表格（主力/做市/噪音/散戶/個人）
         // 為避免 UI 過度頻繁刷新，這裡每 2 tick 更新一次即可
         try {
-            if (model.getTimeStep() % 2 == 0) {
-                mainView.updateTraderInfoTable(model.getTraderSnapshots());
+            if (callbackModel.getTimeStep() % 2 == 0) {
+                mainView.updateTraderInfoTable(callbackModel.getTraderSnapshots());
             }
         } catch (Exception uiEx1) {
             logger.warn("更新市場參與者表格失敗：" + uiEx1.getMessage(), "UI_UPDATE");
@@ -818,8 +1030,8 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
 
         // 新增：更新主力階段與近期趨勢顯示
         try {
-            double recentTrend = model.getMarketAnalyzer().getRecentPriceTrend();
-            String phaseName = model.getMainForce() != null ? model.getMainForce().getPhaseName() : "-";
+            double recentTrend = callbackModel.getMarketAnalyzer().getRecentPriceTrend();
+            String phaseName = callbackModel.getMainForce() != null ? callbackModel.getMainForce().getPhaseName() : "-";
             mainView.updateMainForceStatus(phaseName, recentTrend);
             controlView.updateMainForceStatus(phaseName, recentTrend);
         } catch (Exception uiEx2) {
@@ -874,6 +1086,7 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
 
     @Override
     public void onUserAccountUpdated(int stockQuantity, double cash, double avgPrice, double targetPrice) {
+        mainView.refreshFormalTradingScreen();
         controlView.updateUserInfo(stockQuantity, cash, avgPrice, targetPrice);
 
         // 更新快捷交易面板的資金和持股
@@ -890,7 +1103,12 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
 
     @Override
     public void onOrderBookChanged() {
-        mainView.updateOrderBookDisplay(model.getOrderBook());
+        StockMarketModel callbackModel = model;
+        mainView.refreshFormalTradingScreen();
+        if (callbackModel.isCareerInformationRestricted()) {
+            return;
+        }
+        mainView.updateOrderBookDisplay(callbackModel.getOrderBook());
     }
 
     // ======== 價格提醒事件監聽器方法 ========
@@ -1168,14 +1386,37 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
         });
     }
 
+    private void recordCareerPersonalTrade(PlayerTradeFill fill) {
+        if (closed.get()) {
+            throw new IllegalStateException("Career controller closed before player trade statistics update");
+        }
+        PersonalStatisticsManager manager = personalStatsMgr.orElseThrow(
+                () -> new IllegalStateException("Career personal statistics manager is unavailable"));
+        boolean recorded = fill.side() == OrderSide.BUY
+                ? manager.tryRecordBuyTrade(fill.quantity(), fill.price(), fill.price())
+                : manager.tryRecordSellTrade(fill.quantity(), fill.price(), fill.price());
+        if (!recorded) {
+            throw new IllegalStateException("Career personal statistics update failed");
+        }
+        if (manager.hasIncompleteTradeStatistics()
+                && careerStatisticsIncompleteReported.compareAndSet(false, true)) {
+            logger.warn("Career personal trade statistics may be incomplete", "CAREER_TRADE_STATS");
+        }
+        SwingUtilities.invokeLater(() -> {
+            if (!closed.get()) {
+                controlView.getPersonalStatsPanel().updateStatistics(manager.getStatistics());
+            }
+        });
+    }
+
     // ======== 快捷交易事件監聽器方法 ========
     @Override
     public void onQuickTradeExecute(QuickTradeConfig config) {
         try {
             // 獲取當前帳戶狀態
-            UserAccount userAccount = model.getUserInvestor().getAccount();
-            double availableFunds = userAccount.getAvailableFunds();
-            int currentHoldings = userAccount.getStockInventory();
+            var account = currentPlayerAccountSnapshot().account();
+            double availableFunds = account.availableCashCents() / 100.0;
+            int currentHoldings = account.availableStocks();
             double currentPrice = model.getStock().getPrice();
 
             // 計算交易參數
@@ -1189,31 +1430,25 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
             }
 
             // 執行交易
-            boolean success;
-            ExecutionResult execution = null;
+            TradeOutcome tradeOutcome;
             if (config.isBuy()) {
-                if (config.isMarketOrder()) {
-                    execution = model.executeMarketBuyResult(result.getQuantity());
-                    success = execution.filledVolume() > 0;
-                } else {
-                    success = model.executeLimitBuy(result.getQuantity(), result.getPrice());
-                }
+                tradeOutcome = config.isMarketOrder()
+                        ? tradeCoordinator.marketBuy(result.getQuantity())
+                        : tradeCoordinator.limitBuy(result.getQuantity(), result.getPrice());
             } else {
-                if (config.isMarketOrder()) {
-                    execution = model.executeMarketSellResult(result.getQuantity());
-                    success = execution.filledVolume() > 0;
-                } else {
-                    success = model.executeLimitSell(result.getQuantity(), result.getPrice());
-                }
+                tradeOutcome = config.isMarketOrder()
+                        ? tradeCoordinator.marketSell(result.getQuantity())
+                        : tradeCoordinator.limitSell(result.getQuantity(), result.getPrice());
             }
+            boolean success = tradeOutcome.successful();
 
             if (success) {
                 int reportedQuantity = config.isMarketOrder()
-                        ? execution.filledVolume() : result.getQuantity();
+                        ? tradeOutcome.filledQuantity() : result.getQuantity();
                 double reportedPrice = config.isMarketOrder()
-                        ? execution.averagePrice() : result.getPrice();
+                        ? tradeOutcome.averagePrice() : result.getPrice();
                 double reportedTotal = config.isMarketOrder()
-                        ? execution.totalValue() : result.getTotalAmount();
+                        ? tradeOutcome.totalValue() : result.getTotalAmount();
                 // 顯示成功訊息
                 String tradeType = config.isBuy() ? "買入" : "賣出";
                 if (config.isMarketOrder()) {
@@ -1302,13 +1537,22 @@ public class StockMarketController implements StockMarketModel.ModelListener, Pr
      */
     private void updateQuickTradePanelStatus() {
         if (quickTradePanel != null) {
-            UserAccount userAccount = model.getUserInvestor().getAccount();
+            var account = currentPlayerAccountSnapshot().account();
             double currentPrice = model.getStock().getPrice();
 
             quickTradePanel.updateCurrentPrice(currentPrice);
-            quickTradePanel.updateAvailableFunds(userAccount.getAvailableFunds());
-            quickTradePanel.updateCurrentHoldings(userAccount.getStockInventory());
+            quickTradePanel.updateAvailableFunds(account.availableCashCents() / 100.0);
+            quickTradePanel.updateCurrentHoldings(account.availableStocks());
         }
+    }
+
+    private PlayerAccountSnapshot currentPlayerAccountSnapshot() {
+        return sessionRuntime.readCurrentPlayerAccount();
+    }
+
+    private PlayerAccountFacts currentPlayerAccountFacts() {
+        PlayerAccountSnapshot snapshot = currentPlayerAccountSnapshot();
+        return new PlayerAccountFacts(snapshot.account(), snapshot.averageCostPrice());
     }
 
     /**

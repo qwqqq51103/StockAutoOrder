@@ -33,6 +33,10 @@ public class MarketAnalyzer {
     private double averageLoss = 0.0;
     private boolean rsiInitialized = false;
     private Double previousClose = null;
+    private Runnable gameplayMutationGuard = () -> { };
+    private boolean gameplayMutationGuardBound;
+    private Runnable restoreMutationGuard = () -> { };
+    private boolean restoreMutationGuardBound;
 
     /**
      * 構造函數
@@ -47,6 +51,22 @@ public class MarketAnalyzer {
         this.priceHistoryCapacity = Math.max(smaPeriod, DEFAULT_PRICE_HISTORY_CAPACITY);
     }
 
+    public synchronized void bindRestoreMutationGuard(Runnable guard) {
+        if (restoreMutationGuardBound) {
+            throw new IllegalStateException("market analyzer restore guard is already bound");
+        }
+        restoreMutationGuard = java.util.Objects.requireNonNull(guard, "guard");
+        restoreMutationGuardBound = true;
+    }
+
+    public synchronized void bindGameplayMutationGuard(Runnable guard) {
+        if (gameplayMutationGuardBound) {
+            throw new IllegalStateException("market analyzer gameplay guard is already bound");
+        }
+        gameplayMutationGuard = java.util.Objects.requireNonNull(guard, "guard");
+        gameplayMutationGuardBound = true;
+    }
+
     /**
      * 添加交易數據並更新價格和成交量歷史
      *
@@ -54,6 +74,7 @@ public class MarketAnalyzer {
      * @param volume 成交量
      */
     public synchronized void addTransaction(double price, int volume) {
+        gameplayMutationGuard.run();
         // 調試輸出
         //System.out.println("MarketAnalyzer - 添加交易數據 - 價格: " + price + ", 成交量: " + volume);
 
@@ -79,6 +100,7 @@ public class MarketAnalyzer {
      * @param price 當前價格
      */
     public synchronized void addPrice(double price) {
+        gameplayMutationGuard.run();
         // 調試輸出
         //System.out.println("MarketAnalyzer - 添加價格波動數據 - 價格: " + price);
 
@@ -362,5 +384,151 @@ public class MarketAnalyzer {
 
     private double averageOfRecentPrices(int period) {
         return recentPrices(period).stream().mapToDouble(Double::doubleValue).average().orElse(Double.NaN);
+    }
+
+    /**
+     * Captures the bounded continuation state without evaluating a derived
+     * indicator.  In particular, this method deliberately does not call
+     * {@link #calculateVolatility()}, because that method updates the cached
+     * volatility value as part of the legacy calculation path.
+     */
+    public synchronized State captureState() {
+        return new State(
+                smaPeriod,
+                priceHistoryCapacity,
+                List.copyOf(recentPriceData),
+                List.copyOf(recentTransactionPrices),
+                List.copyOf(recentVolumes),
+                volatility,
+                sumPriceVolume,
+                sumVolume,
+                rsiPeriod,
+                List.copyOf(gainHistory),
+                List.copyOf(lossHistory),
+                averageGain,
+                averageLoss,
+                rsiInitialized,
+                previousClose);
+    }
+
+    /** Restore-only continuation seam; it does not warm up or recalculate indicators. */
+    public synchronized void restoreState(State state) {
+        validateStateForRestore(state);
+        recentPriceData.clear();
+        recentPriceData.addAll(state.recentPriceData());
+        recentTransactionPrices.clear();
+        recentTransactionPrices.addAll(state.recentTransactionPrices());
+        recentVolumes.clear();
+        recentVolumes.addAll(state.recentVolumes());
+        gainHistory.clear();
+        gainHistory.addAll(state.gainHistory());
+        lossHistory.clear();
+        lossHistory.addAll(state.lossHistory());
+        volatility = state.volatility();
+        sumPriceVolume = state.sumPriceVolume();
+        sumVolume = state.sumVolume();
+        averageGain = state.averageGain();
+        averageLoss = state.averageLoss();
+        rsiInitialized = state.rsiInitialized();
+        previousClose = state.previousClose();
+    }
+
+    /** Checks a detached analyzer state against this target without mutating it. */
+    public synchronized void validateStateForRestore(State state) {
+        restoreMutationGuard.run();
+        if (state == null || state.smaPeriod() != smaPeriod
+                || state.priceHistoryCapacity() != priceHistoryCapacity
+                || state.rsiPeriod() != rsiPeriod) {
+            throw new IllegalArgumentException("market analyzer configuration does not match");
+        }
+        if (state.sumVolume() < 0 || !Double.isFinite(state.volatility())
+                || !Double.isFinite(state.sumPriceVolume())
+                || !Double.isFinite(state.averageGain())
+                || !Double.isFinite(state.averageLoss())
+                || state.previousClose() != null && (!Double.isFinite(state.previousClose())
+                        || state.previousClose() <= 0)
+                || state.volatility() < 0 || state.sumVolume() > 0 && state.sumPriceVolume() < 0
+                || state.averageGain() < 0 || state.averageLoss() < 0) {
+            throw new IllegalArgumentException("invalid market analyzer state");
+        }
+        if (state.recentPriceData().size() > priceHistoryCapacity
+                || state.recentTransactionPrices().size() > smaPeriod
+                || state.recentVolumes().size() > smaPeriod
+                || state.gainHistory().size() > rsiPeriod
+                || state.lossHistory().size() > rsiPeriod
+                || state.recentVolumes().stream().anyMatch(volume -> volume < 0)
+                || state.recentPriceData().stream().anyMatch(price -> price <= 0)
+                || state.recentTransactionPrices().stream().anyMatch(price -> price <= 0)
+                || state.gainHistory().stream().anyMatch(value -> value < 0)
+                || state.lossHistory().stream().anyMatch(value -> value < 0)) {
+            throw new IllegalArgumentException("market analyzer history exceeds its bounds");
+        }
+        validateFinite(state.recentPriceData(), "recent price data");
+        validateFinite(state.recentTransactionPrices(), "recent transaction prices");
+        validateFinite(state.gainHistory(), "gain history");
+        validateFinite(state.lossHistory(), "loss history");
+        if (state.recentTransactionPrices().size() != state.recentVolumes().size()) {
+            throw new IllegalArgumentException("transaction price and volume history differ");
+        }
+        if (state.gainHistory().size() != state.lossHistory().size()
+                || state.rsiInitialized() != (state.gainHistory().size() == rsiPeriod)
+                || state.previousClose() == null
+                        != state.recentPriceData().isEmpty()
+                || state.previousClose() != null
+                        && Double.compare(state.previousClose(), state.recentPriceData().get(
+                                state.recentPriceData().size() - 1)) != 0) {
+            throw new IllegalArgumentException("market analyzer history state is inconsistent");
+        }
+        long expectedVolume = 0;
+        double expectedPriceVolume = 0;
+        for (int volume : state.recentVolumes()) {
+            expectedVolume = Math.addExact(expectedVolume, volume);
+        }
+        for (int index = 0; index < state.recentVolumes().size(); index++) {
+            expectedPriceVolume += state.recentTransactionPrices().get(index)
+                    * state.recentVolumes().get(index);
+        }
+        double priceVolumeTolerance = Math.max(1.0, Math.abs(expectedPriceVolume)) * 1e-9;
+        if (expectedVolume != state.sumVolume() || !Double.isFinite(expectedPriceVolume)
+                || state.sumVolume() > 0
+                        && Math.abs(expectedPriceVolume - state.sumPriceVolume())
+                                > priceVolumeTolerance) {
+            throw new IllegalArgumentException("market analyzer volume aggregate is inconsistent");
+        }
+    }
+
+    private static void validateFinite(List<? extends Number> values, String field) {
+        if (values == null) throw new IllegalArgumentException(field + " is null");
+        for (Number value : values) {
+            if (value == null || !Double.isFinite(value.doubleValue())) {
+                throw new IllegalArgumentException(field + " contains a non-finite value");
+            }
+        }
+    }
+
+    /** Immutable, bounded market-analyzer continuation data. */
+    public record State(
+            int smaPeriod,
+            int priceHistoryCapacity,
+            List<Double> recentPriceData,
+            List<Double> recentTransactionPrices,
+            List<Integer> recentVolumes,
+            double volatility,
+            double sumPriceVolume,
+            int sumVolume,
+            int rsiPeriod,
+            List<Double> gainHistory,
+            List<Double> lossHistory,
+            double averageGain,
+            double averageLoss,
+            boolean rsiInitialized,
+            Double previousClose) {
+        public State {
+            recentPriceData = List.copyOf(recentPriceData);
+            recentTransactionPrices = List.copyOf(recentTransactionPrices);
+            recentVolumes = List.copyOf(recentVolumes);
+            gainHistory = List.copyOf(gainHistory);
+            lossHistory = List.copyOf(lossHistory);
+        }
     }
 }

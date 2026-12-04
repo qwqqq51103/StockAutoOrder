@@ -35,4 +35,13 @@ public interface BotStrategy {
      * writes or clears the source state through this method.
      */
     default int committedCooldownUntilTick() { return 0; }
+
+    /** Optional bounded continuation seam for stateful local strategies. */
+    default BotStrategyContinuationState captureContinuationState() { return null; }
+
+    /** Restore-only counterpart; legacy/stateless strategies remain no-ops. */
+    default void restoreContinuationState(BotStrategyContinuationState state) { }
+
+    /** Binds the owning model's restore boundary when this strategy is model-owned. */
+    default void bindRestoreMutationGuard(Runnable guard) { }
 }

@@ -20,11 +20,18 @@ public final class TradeTapeMetrics {
     }
 
     public synchronized long record(boolean buyerInitiated, int volume, double absoluteSlippage) {
-        if (volume < 0 || !Double.isFinite(absoluteSlippage) || absoluteSlippage < 0) {
+        return record(buyerInitiated, volume, absoluteSlippage, true);
+    }
+
+    public synchronized long record(boolean buyerInitiated, int volume,
+            double absoluteSlippage, boolean slippageAvailable) {
+        if (volume < 0 || (slippageAvailable
+                && (!Double.isFinite(absoluteSlippage) || absoluteSlippage < 0))) {
             throw new IllegalArgumentException("Invalid trade metrics");
         }
         long timestamp = clock.millis();
-        trades.addLast(new Trade(timestamp, buyerInitiated, volume, absoluteSlippage));
+        trades.addLast(new Trade(timestamp, buyerInitiated, volume,
+                slippageAvailable ? absoluteSlippage : 0.0, slippageAvailable));
         prune(timestamp);
         return timestamp;
     }
@@ -39,6 +46,7 @@ public final class TradeTapeMetrics {
         long buyVolume = 0;
         long sellVolume = 0;
         double slippageSum = 0;
+        int slippageSampleCount = 0;
         int maximumBuyStreak = 0;
         int maximumSellStreak = 0;
         int currentStreak = 0;
@@ -49,7 +57,10 @@ public final class TradeTapeMetrics {
             totalVolume += trade.volume();
             if (trade.buyerInitiated()) buyVolume += trade.volume();
             else sellVolume += trade.volume();
-            slippageSum += trade.absoluteSlippage();
+            if (trade.slippageAvailable()) {
+                slippageSum += trade.absoluteSlippage();
+                slippageSampleCount++;
+            }
             if (currentSide == null || currentSide != trade.buyerInitiated()) {
                 currentSide = trade.buyerInitiated();
                 currentStreak = 1;
@@ -64,7 +75,8 @@ public final class TradeTapeMetrics {
         long directionalVolume = buyVolume + sellVolume;
         double buyPercentage = directionalVolume == 0 ? 0 : buyVolume * 100.0 / directionalVolume;
         return new Snapshot(tradeCount, totalVolume, buyPercentage, 100.0 - buyPercentage,
-                tradeCount / seconds, totalVolume / seconds, slippageSum / tradeCount,
+                tradeCount / seconds, totalVolume / seconds,
+                slippageSampleCount == 0 ? Double.NaN : slippageSum / slippageSampleCount,
                 totalVolume / (double) tradeCount, maximumBuyStreak, maximumSellStreak);
     }
 
@@ -75,7 +87,7 @@ public final class TradeTapeMetrics {
     }
 
     private record Trade(long timestamp, boolean buyerInitiated, int volume,
-            double absoluteSlippage) { }
+            double absoluteSlippage, boolean slippageAvailable) { }
 
     public record Snapshot(int tradeCount, long totalVolume, double buyPercentage,
             double sellPercentage, double tradesPerSecond, double volumePerSecond,

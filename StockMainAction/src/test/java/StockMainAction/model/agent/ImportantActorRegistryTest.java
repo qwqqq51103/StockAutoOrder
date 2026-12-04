@@ -4,14 +4,18 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
+import StockMainAction.model.StockMarketModel;
+
 import java.util.Set;
 import java.util.stream.Collectors;
 import org.junit.Test;
 
 public class ImportantActorRegistryTest {
+    private static final ImportantActorRegistry LEGACY_MODEL_REGISTRY = createLegacyModelRegistry();
+
     @Test
     public void defaultsContainSixUniquePublicIdentitiesAndBindings() {
-        ImportantActorRegistry registry = ImportantActorRegistry.defaults();
+        ImportantActorRegistry registry = LEGACY_MODEL_REGISTRY;
 
         assertEquals(6, registry.descriptors().size());
         assertEquals(6, registry.descriptors().stream()
@@ -35,13 +39,13 @@ public class ImportantActorRegistryTest {
 
     @Test(expected = IllegalArgumentException.class)
     public void duplicateAgentIdsAreRejected() {
-        ImportantActorRegistry.Descriptor first = ImportantActorRegistry.defaults().descriptors().get(0);
+        ImportantActorRegistry.Descriptor first = LEGACY_MODEL_REGISTRY.descriptors().get(0);
         new ImportantActorRegistry(java.util.List.of(first, first, first, first, first, first));
     }
 
     @Test
     public void identityHasNoRuntimeAccountState() {
-        AgentIdentity identity = ImportantActorRegistry.defaults().descriptors().get(0).identity();
+        AgentIdentity identity = LEGACY_MODEL_REGISTRY.descriptors().get(0).identity();
 
         assertNotNull(identity.agentId());
         assertNotNull(identity.publicDescription());
@@ -52,5 +56,11 @@ public class ImportantActorRegistryTest {
         assertTrue(!fieldNames.contains("account"));
         assertTrue(!fieldNames.contains("cash"));
         assertTrue(!fieldNames.contains("shares"));
+    }
+
+    private static ImportantActorRegistry createLegacyModelRegistry() {
+        try (StockMarketModel model = new StockMarketModel()) {
+            return model.getImportantActorRegistry();
+        }
     }
 }

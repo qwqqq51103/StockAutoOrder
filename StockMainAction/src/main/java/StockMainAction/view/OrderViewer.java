@@ -3,6 +3,7 @@ package StockMainAction.view;
 import StockMainAction.model.core.OrderBook;
 import StockMainAction.util.logging.MarketLogger;
 import StockMainAction.view.swing.WindowSizing;
+import StockMainAction.view.ui.UiResourceManager;
 import StockMainAction.view.order.OrderBookSnapshot;
 import StockMainAction.view.order.OrderTableModel;
 import StockMainAction.view.order.OrderViewerCoordinator;
@@ -91,11 +92,8 @@ public class OrderViewer extends JFrame {
         setDefaultCloseOperation(JFrame.DISPOSE_ON_CLOSE);
 
         // 設置圖標
-        try {
-            setIconImage(new ImageIcon("icons/orders.png").getImage());
-        } catch (Exception e) {
-            // 忽略圖標載入失敗
-        }
+        Image icon = UiResourceManager.image("icons/orders.png");
+        if (icon != null) setIconImage(icon);
 
         // 主面板
         JPanel mainPanel = new JPanel(new BorderLayout());

@@ -1,5 +1,9 @@
 package StockMainAction.model.agent;
 
+import StockMainAction.model.RestoreMutationGuard;
+import StockMainAction.model.CareerLaoWangBeliefOwnerSnapshot;
+import StockMainAction.model.StockMarketModel;
+
 import StockMainAction.model.RetailInvestorAI;
 import StockMainAction.model.account.AccountSnapshot;
 import StockMainAction.model.bot.BotDecision;
@@ -9,6 +13,7 @@ import StockMainAction.model.bot.RetailBotConfig;
 import StockMainAction.model.core.Transaction;
 import StockMainAction.model.game.MarketEventDefinition;
 import StockMainAction.model.agent.policy.LaoWangGoalPolicyAdapter;
+import StockMainAction.model.agent.policy.LaoWangGoalLifecyclePolicy;
 import StockMainAction.model.agent.policy.LaoWangRiskPolicyAdapter;
 import StockMainAction.model.agent.policy.AgentGoalPolicy;
 import StockMainAction.model.agent.policy.LegacyRetailTacticalPolicyAdapter;
@@ -41,6 +46,16 @@ import java.util.Optional;
  * the existing RetailInvestorAI gateway.</p>
  */
 public final class LaoWangRuntime {
+    private final RestoreMutationGuard restoreMutationGuard = new RestoreMutationGuard();
+    public void bindRestoreMutationGuard(Runnable guard) {
+        restoreMutationGuard.bind(guard);
+        runtime.bindRestoreMutationGuard(guard);
+        beliefRuntime.bindRestoreMutationGuard(guard);
+        goalShadowRuntime.bindRestoreMutationGuard(guard);
+        goalAwareRuntime.bindRestoreMutationGuard(guard);
+        support.bindRestoreMutationGuard(guard);
+        goalPolicy.lifecyclePolicy().bindRestoreMutationGuard(guard);
+    }
     public static final String ACTOR_ID = "actor.lao_wang";
     public static final String LEGACY_TRADER_ID = "RetailInvestor3";
 
@@ -56,14 +71,28 @@ public final class LaoWangRuntime {
     private final LaoWangBeliefRuntime beliefRuntime;
     private final LaoWangGoalShadowRuntime goalShadowRuntime;
     private final LaoWangGoalAwareRuntime goalAwareRuntime;
+    private final Object sessionLifecycleLock;
+    private final java.util.function.LongSupplier simulationTickProvider;
     private volatile LaoWangRuntimeMode mode = LaoWangRuntimeMode.LEGACY;
     private boolean compatibilityGoalHandoffActive;
+    private boolean loadedFromV1Origin;
 
     public LaoWangRuntime(
             AgentIdentity identity,
             String symbol,
             RetailInvestorAI owner,
             BotStrategy legacyStrategy) {
+        // Compatibility construction has no session tick authority, so depth V2 fails closed.
+        this(identity, symbol, owner, legacyStrategy, new Object(), () -> -1L);
+    }
+
+    public LaoWangRuntime(
+            AgentIdentity identity,
+            String symbol,
+            RetailInvestorAI owner,
+            BotStrategy legacyStrategy,
+            Object sessionLifecycleLock,
+            java.util.function.LongSupplier simulationTickProvider) {
         AgentIdentity actorIdentity = Objects.requireNonNull(identity, "identity");
         if (!ACTOR_ID.equals(actorIdentity.agentId())) {
             throw new IllegalArgumentException("Lao Wang runtime identity mismatch");
@@ -71,6 +100,10 @@ public final class LaoWangRuntime {
         if (!LEGACY_TRADER_ID.equals(actorIdentity.legacyTraderId())) {
             throw new IllegalArgumentException("Lao Wang legacy binding mismatch");
         }
+        this.sessionLifecycleLock = Objects.requireNonNull(
+                sessionLifecycleLock, "sessionLifecycleLock");
+        this.simulationTickProvider = Objects.requireNonNull(
+                simulationTickProvider, "simulationTickProvider");
         this.owner = Objects.requireNonNull(owner, "owner");
         if (!LEGACY_TRADER_ID.equals(owner.getTraderID())) {
             throw new IllegalArgumentException("Lao Wang owner must be RetailInvestor3");
@@ -166,7 +199,8 @@ public final class LaoWangRuntime {
         RiskAssessment risk = goalAwareRuntime.assessRisk(
                 context, tacticalPolicy.decisionFor(snapshot.tick()), tactical);
         LaoWangGoalAwareRuntime.Evaluation evaluation = goalAwareRuntime.evaluateGoal(
-                context, beliefView, candidate, feasibility, tactical, risk);
+                context, beliefView, candidate, feasibility, tactical, risk,
+                beliefRuntime.pressurePolicy());
 
         AgentGoal actualGoal = evaluation.actualGoal();
         ExecutionProposal proposal;
@@ -252,6 +286,58 @@ public final class LaoWangRuntime {
         return mode;
     }
 
+    /** Exact detached Career Belief-owner copy under model -> wrapper -> runtime lock order. */
+    public synchronized CareerLaoWangBeliefOwnerSnapshot.RuntimeState
+            captureCareerBeliefOwnerState(
+                    StockMarketModel.CareerLaoWangRuntimeCapturePermit permit,
+                    LaoWangRuntimeMode modelRuntimeMode,
+                    BeliefRuntimeMode modelCachedBeliefMode,
+                    boolean modelDepthV2EverEnabled, boolean modelLoadedFromV1Origin) {
+        Objects.requireNonNull(permit, "permit").consumeFor(this);
+        StockMainAction.model.StockMarketModel.CareerLaoWangBeliefRuntimeCapturePermit child =
+                permit.issueBeliefRuntimePermit(beliefRuntime);
+        try {
+            CareerLaoWangBeliefOwnerSnapshot.RuntimeState result =
+                    beliefRuntime.captureCareerOwnerState(child, modelRuntimeMode,
+                            modelCachedBeliefMode, modelDepthV2EverEnabled,
+                            modelLoadedFromV1Origin, mode,
+                            compatibilityGoalHandoffActive, loadedFromV1Origin);
+            permit.assertConsumedActiveFor(this);
+            child.assertConsumedActiveFor(beliefRuntime);
+            return result;
+        } finally {
+            child.revoke();
+        }
+    }
+
+    /** Exact detached Career copy of the separate support owner. */
+    public synchronized LaoWangRuntimeSupport.ContinuationState
+            captureCareerSupportOwnerState(
+                    StockMarketModel.CareerLaoWangSupportRuntimeCapturePermit permit) {
+        Objects.requireNonNull(permit, "permit").consumeFor(this);
+        if (mode != LaoWangRuntimeMode.LEGACY || loadedFromV1Origin
+                || compatibilityGoalHandoffActive) {
+            throw new IllegalStateException(
+                    "Career Lao Wang support capture requires the untouched legacy wrapper");
+        }
+        beliefRuntime.assertCareerSupportOwnerCaptureMode();
+        StockMarketModel.CareerLaoWangSupportRuntimeCaptureChildPermit child =
+                permit.issueSupportPermit(support);
+        try {
+            synchronized (support) {
+                child.consumeFor(support);
+                LaoWangRuntimeSupport.ContinuationState state =
+                        support.captureContinuationState();
+                support.validateContinuationState(
+                        state, permit.captureSimulationTickFor(this));
+                child.assertConsumedActiveFor(support);
+                return state;
+            }
+        } finally {
+            child.revoke();
+        }
+    }
+
     public synchronized void recordPreparedIntentExecution(
             OrderIntent intent, StrategyExecutionResult result, int tick) {
         if (isGoalAwareActive()) {
@@ -301,19 +387,188 @@ public final class LaoWangRuntime {
                 result.failureReason()));
     }
 
-    public synchronized void requestBeliefMode(BeliefRuntimeMode mode) {
-        beliefRuntime.requestMode(mode);
+    public void requestBeliefMode(BeliefRuntimeMode mode) {
+        BeliefRuntimeMode selected = Objects.requireNonNull(mode, "mode");
+        synchronized (sessionLifecycleLock) {
+            synchronized (this) {
+                if (selected == BeliefRuntimeMode.GOAL_AWARE_DEPTH_V2) {
+                    if (loadedFromV1Origin) {
+                        throw new IllegalStateException(
+                                "a V1-restored session cannot enter GOAL_AWARE_DEPTH_V2");
+                    }
+                    if (simulationTickProvider.getAsLong() != 0L) {
+                        throw new IllegalStateException(
+                                "GOAL_AWARE_DEPTH_V2 can only be selected before the first tick");
+                    }
+                    beliefRuntime.requestDepthV2Mode();
+                } else {
+                    beliefRuntime.requestMode(selected);
+                }
+            }
+        }
+    }
+
+    /** Session-local metadata installed only by detached V1 restoration. */
+    public void markLoadedFromV1Origin() {
+        synchronized (sessionLifecycleLock) {
+            synchronized (this) {
+                loadedFromV1Origin = true;
+                beliefRuntime.markLoadedFromV1Origin();
+            }
+        }
+    }
+
+    /** Captures one exact actor-owned cut under the shared model lifecycle lock. */
+    public synchronized ContinuationState captureExactContinuationState(
+            boolean modelDepthV2EverEnabled, long simulationTick) {
+        requireLifecycleLock();
+        if (simulationTick < 0 || !beliefRuntime.hasEverRequestedDepthV2()) {
+            throw new IllegalStateException("exact Lao Wang continuation requires the actor V2 latch");
+        }
+        if (!goalShadowRuntime.isInactiveAndEmpty()) {
+            throw new IllegalStateException(
+                    "GOAL_SHADOW must be inactive and empty for V2 continuation");
+        }
+        return new ContinuationState(ContinuationState.CURRENT_VERSION,
+                simulationTick, modelDepthV2EverEnabled,
+                beliefRuntime.hasEverRequestedDepthV2(), mode,
+                compatibilityGoalHandoffActive, beliefRuntime.captureState(),
+                runtime.captureContinuationState(),
+                goalAwareRuntime.captureExactContinuationState(),
+                goalPolicy.lifecyclePolicy().captureContinuationState(),
+                support.captureContinuationState(), goalShadowRuntime.active(),
+                loadedFromV1Origin);
+    }
+
+    /** Restores the exact actor bundle into a detached model at its captured tick. */
+    public synchronized void restoreExactContinuationState(
+            ContinuationState restored, long detachedSimulationTick) {
+        restoreMutationGuard.assertAllowed();
+        requireLifecycleLock();
+        validateExactContinuationState(restored, detachedSimulationTick);
+
+        beliefRuntime.restoreContinuationState(restored.beliefState());
+        goalPolicy.lifecyclePolicy().restoreContinuationState(restored.lifecycleState());
+        runtime.restoreExactContinuationState(restored.compatibilityState());
+        goalAwareRuntime.restoreExactContinuationState(restored.goalAwareState());
+        support.restoreContinuationState(restored.supportState());
+        mode = restored.runtimeMode();
+        compatibilityGoalHandoffActive = restored.compatibilityGoalHandoffActive();
+    }
+
+    public synchronized void validateExactContinuationState(
+            ContinuationState restored, long detachedSimulationTick) {
+        requireLifecycleLock();
+        Objects.requireNonNull(restored, "restored");
+        if (restored.version() != ContinuationState.CURRENT_VERSION
+                || restored.simulationTick() != detachedSimulationTick
+                || !restored.actorDepthV2EverRequested()
+                || !restored.beliefState().depthV2EverRequested()
+                || restored.loadedV1OriginGuarded()
+                || restored.goalShadowActive()
+                || !allowedContinuationMode(restored.beliefState().activeMode())
+                || !allowedContinuationMode(restored.beliefState().requestedMode())
+                || restored.goalAwareState().active()
+                        != isGoalAwareMode(restored.beliefState().activeMode())
+                || restored.goalAwareState().active()
+                        && restored.compatibilityGoalHandoffActive()
+                || restored.compatibilityGoalHandoffActive()
+                        && !restored.compatibilityState().goalAwarePath()
+                || !goalShadowRuntime.isInactiveAndEmpty()
+                || loadedFromV1Origin) {
+            throw new IllegalArgumentException("invalid Lao Wang actor continuation boundary");
+        }
+        validateTickBounds(restored, detachedSimulationTick);
+        beliefRuntime.validateContinuationState(restored.beliefState());
+        runtime.validateExactContinuationState(restored.compatibilityState());
+        goalAwareRuntime.validateExactContinuationState(restored.goalAwareState());
+        support.validateContinuationState(restored.supportState(), detachedSimulationTick);
+        var account = owner.getAccount().snapshot();
+        validateGoalProgress(restored.compatibilityState().currentGoal(),
+                restored.compatibilityState().progress(), account);
+        validateGoalProgress(restored.goalAwareState().currentGoal(),
+                restored.goalAwareState().lastProgress(), account);
+        if (!ACTOR_ID.equals(restored.supportState().snapshot().actorAgentId())
+                || restored.lifecycleState() == null) {
+            throw new IllegalArgumentException("invalid Lao Wang actor-owned state");
+        }
+    }
+
+    private static void validateTickBounds(ContinuationState state, long tick) {
+        LaoWangBeliefRuntime.RuntimeState belief = state.beliefState();
+        if (belief.lastObservationTick() > tick || belief.lastUpdateTick() > tick
+                || belief.currentView().observedTick() > tick) {
+            throw new IllegalArgumentException("Lao Wang Belief state is ahead of its session tick");
+        }
+        for (var observation : belief.currentTickQueue()) {
+            if (observation.tick() > tick) {
+                throw new IllegalArgumentException("current own-execution queue is ahead of session");
+            }
+        }
+        for (var observation : belief.nextTickQueue()) {
+            if (observation.tick() > tick) {
+                throw new IllegalArgumentException("next own-execution queue is ahead of session");
+            }
+        }
+        var goal = state.goalAwareState();
+        if (goal.lastGoalEvaluationTick() > tick || goal.lastRecordedDecisionTick() > tick
+                || goal.lastRiskTick() > tick
+                || goal.coordinatorState().lastEvaluatedTick() > tick
+                || goal.riskState().lastEvaluationTick() != Integer.MIN_VALUE
+                        && goal.riskState().lastEvaluationTick() > tick
+                || state.compatibilityState().lastTerminalTick() > tick
+                || state.lifecycleState().lastEvaluatedTick() > tick
+                || state.supportState().lastSourceEvaluationTick() > tick) {
+            throw new IllegalArgumentException("Lao Wang continuation clock is ahead of session");
+        }
+        long pendingBoundary = tick == Long.MAX_VALUE ? Long.MAX_VALUE : tick + 1;
+        if (!goalWithinTick(goal.currentGoal(), pendingBoundary)
+                || !goalWithinTick(goal.lastTerminalGoal(), pendingBoundary)
+                || goal.goalHistory().stream().anyMatch(value -> !goalWithinTick(value, pendingBoundary))) {
+            throw new IllegalArgumentException("Lao Wang Goal history is ahead of session");
+        }
+        if (goal.pendingCreate() != null
+                && goal.pendingCreate().activationTick() > pendingBoundary) {
+            throw new IllegalArgumentException("pending Lao Wang Goal exceeds T+1 boundary");
+        }
+    }
+
+    private static boolean goalWithinTick(AgentGoal goal, long maximumTick) {
+        return goal == null || goal.createdTick() <= maximumTick
+                && goal.activatedTick() <= maximumTick
+                && goal.updatedTick() <= maximumTick;
+    }
+
+    private void validateGoalProgress(
+            AgentGoal goal, GoalProgress progress,
+            StockMainAction.model.account.AccountSnapshot account) {
+        if (!new GoalProgressEvaluator().isValidContinuation(goal, progress, account)) {
+            throw new IllegalArgumentException(
+                    "Lao Wang Goal progress is inconsistent with its continuation state");
+        }
+    }
+
+    private static boolean allowedContinuationMode(BeliefRuntimeMode value) {
+        return value == BeliefRuntimeMode.GOAL_AWARE_DEPTH_V2
+                || value == BeliefRuntimeMode.BELIEF_OFF;
+    }
+
+    private void requireLifecycleLock() {
+        if (!Thread.holdsLock(sessionLifecycleLock)) {
+            throw new IllegalStateException(
+                    "Lao Wang continuation requires the model lifecycle lock");
+        }
     }
 
     public synchronized void applyBeliefModeAtTick(long tick) {
         BeliefRuntimeMode previous = beliefRuntime.mode();
         beliefRuntime.applyModeAtTick(tick);
         BeliefRuntimeMode selected = beliefRuntime.mode();
-        if (previous != BeliefRuntimeMode.GOAL_AWARE
-                && selected == BeliefRuntimeMode.GOAL_AWARE) {
+        boolean previousGoalAware = isGoalAwareMode(previous);
+        boolean selectedGoalAware = isGoalAwareMode(selected);
+        if (!previousGoalAware && selectedGoalAware) {
             activateGoalAwareAtBoundary(Math.toIntExact(tick));
-        } else if (previous == BeliefRuntimeMode.GOAL_AWARE
-                && selected != BeliefRuntimeMode.GOAL_AWARE) {
+        } else if (previousGoalAware && !selectedGoalAware) {
             handoffGoalAwareAtBoundary(Math.toIntExact(tick));
         }
         goalShadowRuntime.applyActiveMode(selected == BeliefRuntimeMode.GOAL_SHADOW);
@@ -379,13 +634,29 @@ public final class LaoWangRuntime {
         return goalShadowRuntime.diagnosticsSnapshot();
     }
 
+    /** Restore-only GOAL_SHADOW seam; no mode transition or policy evaluation. */
+    public synchronized void restoreDetachedGoalShadowState(
+            ShadowGoal current,
+            ShadowGoal terminal,
+            GoalEvidenceState evidence,
+            int nextGoalSequence) {
+        restoreMutationGuard.assertAllowed();
+        goalShadowRuntime.restoreContinuationState(current, terminal, evidence, nextGoalSequence);
+    }
+
+    /** Restore-only continuation seam for private diagnostics. */
+    public synchronized void restoreGoalAwareEvaluationCount(long count) {
+        restoreMutationGuard.assertAllowed();
+        goalAwareRuntime.restoreEvaluationCount(count);
+    }
+
     public boolean isBeliefGoalShadowActive() {
         return beliefRuntime.mode() == BeliefRuntimeMode.GOAL_SHADOW
                 && goalShadowRuntime.active();
     }
 
     public synchronized boolean isGoalAwareActive() {
-        return beliefRuntime.mode() == BeliefRuntimeMode.GOAL_AWARE
+        return isGoalAwareMode(beliefRuntime.mode())
                 && goalAwareRuntime.active();
     }
 
@@ -444,6 +715,110 @@ public final class LaoWangRuntime {
         return runtime;
     }
 
+    /** Runtime-only detached capture seam; it never consumes Belief queues. */
+    public LaoWangBeliefRuntime beliefRuntime() {
+        return beliefRuntime;
+    }
+
+    /** Runtime-only detached capture seam for the actor-private Goal owner. */
+    public LaoWangGoalAwareRuntime goalAwareRuntimeForVerification() {
+        return goalAwareRuntime;
+    }
+
+    /** Restore-only mode seam; unlike the public setter it does not queue or apply a handoff. */
+    public synchronized void restoreDetachedBeliefState(
+            LaoWangRuntimeMode restoredMode,
+            LaoWangBeliefRuntime.RuntimeState restoredBeliefState) {
+        restoreMutationGuard.assertAllowed();
+        Objects.requireNonNull(restoredMode, "restoredMode");
+        Objects.requireNonNull(restoredBeliefState, "restoredBeliefState");
+        if (restoredBeliefState.activeMode() == BeliefRuntimeMode.GOAL_AWARE_DEPTH_V2
+                || restoredBeliefState.requestedMode() == BeliefRuntimeMode.GOAL_AWARE_DEPTH_V2) {
+            throw new IllegalArgumentException("GOAL_AWARE_DEPTH_V2 sessions cannot be restored");
+        }
+        mode = restoredMode;
+        beliefRuntime.restoreContinuationState(restoredBeliefState);
+        runtime.setGoalAwarePath(mode == LaoWangRuntimeMode.CANDIDATE
+                && !isGoalAwareMode(beliefRuntime.mode()));
+        compatibilityGoalHandoffActive = mode == LaoWangRuntimeMode.CANDIDATE
+                && !isGoalAwareMode(beliefRuntime.mode());
+    }
+
+    /** Restores the detached Career Belief owner without applying a mode handoff. */
+    public synchronized void restoreCareerBeliefOwnerStateFromModel(
+            CareerLaoWangBeliefOwnerSnapshot.RuntimeState ownerState) {
+        restoreMutationGuard.assertAllowed();
+        Objects.requireNonNull(ownerState, "ownerState");
+        if (ownerState.wrapperRuntimeMode() != LaoWangRuntimeMode.LEGACY
+                || ownerState.compatibilityGoalHandoffActive()
+                || ownerState.wrapperLoadedFromV1Origin()
+                || ownerState.beliefRuntimeLoadedFromV1Origin()
+                || ownerState.maxDiagnosticEntries() != beliefRuntime.maxDiagnosticEntries()
+                || loadedFromV1Origin || beliefRuntime.loadedFromV1Origin()) {
+            throw new IllegalArgumentException(
+                    "Career Lao Wang Belief wrapper state is unsupported");
+        }
+        LaoWangBeliefRuntime.RuntimeState beliefState =
+                new LaoWangBeliefRuntime.RuntimeState(ownerState.activeMode(),
+                        ownerState.requestedMode(), ownerState.lastObservationTick(),
+                        ownerState.lastUpdateTick(), ownerState.updateCount(),
+                        ownerState.duplicateUpdateCount(), ownerState.currentView(),
+                        ownerState.currentTickQueue(), ownerState.nextTickQueue(),
+                        ownerState.trace(), ownerState.depthV2EverRequested(),
+                        ownerState.engineState(), ownerState.lastEvidence());
+        beliefRuntime.validateContinuationState(beliefState);
+        restoreDetachedBeliefState(ownerState.wrapperRuntimeMode(), beliefState);
+        compatibilityGoalHandoffActive = ownerState.compatibilityGoalHandoffActive();
+        loadedFromV1Origin = ownerState.wrapperLoadedFromV1Origin();
+        if (!matchesCareerBeliefRuntimeState(ownerState)) {
+            throw new IllegalStateException("Career Lao Wang Belief detached readback failed");
+        }
+    }
+
+    /** Restores Lao Wang's separately captured support owner at the same tick boundary. */
+    public synchronized void restoreCareerSupportOwnerStateFromModel(
+            LaoWangRuntimeSupport.ContinuationState restored, long simulationTick) {
+        restoreMutationGuard.assertAllowed();
+        Objects.requireNonNull(restored, "restored");
+        if (mode != LaoWangRuntimeMode.LEGACY || loadedFromV1Origin
+                || compatibilityGoalHandoffActive
+                || beliefRuntime.mode() != BeliefRuntimeMode.BELIEF_OFF
+                || beliefRuntime.loadedFromV1Origin()) {
+            throw new IllegalStateException(
+                    "Career Lao Wang support restore requires the untouched legacy wrapper");
+        }
+        support.validateContinuationState(restored, simulationTick);
+        support.restoreContinuationState(restored);
+        if (!support.captureContinuationState().equals(restored)) {
+            throw new IllegalStateException("Career Lao Wang support detached readback failed");
+        }
+    }
+
+    private boolean matchesCareerBeliefRuntimeState(
+            CareerLaoWangBeliefOwnerSnapshot.RuntimeState expected) {
+        LaoWangBeliefRuntime.RuntimeState actual = beliefRuntime.captureState();
+        return mode == expected.wrapperRuntimeMode()
+                && compatibilityGoalHandoffActive
+                        == expected.compatibilityGoalHandoffActive()
+                && loadedFromV1Origin == expected.wrapperLoadedFromV1Origin()
+                && beliefRuntime.loadedFromV1Origin()
+                        == expected.beliefRuntimeLoadedFromV1Origin()
+                && beliefRuntime.maxDiagnosticEntries() == expected.maxDiagnosticEntries()
+                && actual.activeMode() == expected.activeMode()
+                && actual.requestedMode() == expected.requestedMode()
+                && actual.depthV2EverRequested() == expected.depthV2EverRequested()
+                && actual.lastObservationTick() == expected.lastObservationTick()
+                && actual.lastUpdateTick() == expected.lastUpdateTick()
+                && actual.updateCount() == expected.updateCount()
+                && actual.duplicateUpdateCount() == expected.duplicateUpdateCount()
+                && actual.currentView().equals(expected.currentView())
+                && actual.currentTickQueue().equals(expected.currentTickQueue())
+                && actual.nextTickQueue().equals(expected.nextTickQueue())
+                && actual.trace().equals(expected.trace())
+                && Objects.equals(actual.engineContinuation(), expected.engineState())
+                && actual.lastEvidence().equals(expected.lastEvidence());
+    }
+
     private void activateGoalAwareAtBoundary(int tick) {
         if (compatibilityGoalHandoffActive) {
             Optional<AgentGoal> goal = runtime.currentGoal();
@@ -492,6 +867,59 @@ public final class LaoWangRuntime {
             return LaoWangGoalDecisionCoordinator.CandidateFeasibility.NO_SETTLED_SHARES;
         }
         return LaoWangGoalDecisionCoordinator.CandidateFeasibility.ELIGIBLE;
+    }
+
+    private static boolean isGoalAwareMode(BeliefRuntimeMode mode) {
+        return mode == BeliefRuntimeMode.GOAL_AWARE
+                || mode == BeliefRuntimeMode.GOAL_AWARE_DEPTH_V2;
+    }
+
+    public record ContinuationState(
+            int version,
+            long simulationTick,
+            boolean modelDepthV2EverEnabled,
+            boolean actorDepthV2EverRequested,
+            LaoWangRuntimeMode runtimeMode,
+            boolean compatibilityGoalHandoffActive,
+            LaoWangBeliefRuntime.RuntimeState beliefState,
+            NamedAgentRuntime.ContinuationState compatibilityState,
+            LaoWangGoalAwareRuntime.ContinuationState goalAwareState,
+            LaoWangGoalLifecyclePolicy.ContinuationState lifecycleState,
+            LaoWangRuntimeSupport.ContinuationState supportState,
+            boolean goalShadowActive,
+            boolean loadedV1OriginGuarded) {
+        public static final int CURRENT_VERSION = 1;
+
+        public ContinuationState(
+                int version,
+                long simulationTick,
+                boolean modelDepthV2EverEnabled,
+                boolean actorDepthV2EverRequested,
+                LaoWangRuntimeMode runtimeMode,
+                boolean compatibilityGoalHandoffActive,
+                LaoWangBeliefRuntime.RuntimeState beliefState,
+                NamedAgentRuntime.ContinuationState compatibilityState,
+                LaoWangGoalAwareRuntime.ContinuationState goalAwareState,
+                LaoWangGoalLifecyclePolicy.ContinuationState lifecycleState,
+                LaoWangRuntimeSupport.ContinuationState supportState,
+                boolean goalShadowActive) {
+            this(version, simulationTick, modelDepthV2EverEnabled,
+                    actorDepthV2EverRequested, runtimeMode, compatibilityGoalHandoffActive,
+                    beliefState, compatibilityState, goalAwareState, lifecycleState,
+                    supportState, goalShadowActive, false);
+        }
+
+        public ContinuationState {
+            runtimeMode = Objects.requireNonNull(runtimeMode, "runtimeMode");
+            beliefState = Objects.requireNonNull(beliefState, "beliefState");
+            compatibilityState = Objects.requireNonNull(compatibilityState, "compatibilityState");
+            goalAwareState = Objects.requireNonNull(goalAwareState, "goalAwareState");
+            lifecycleState = Objects.requireNonNull(lifecycleState, "lifecycleState");
+            supportState = Objects.requireNonNull(supportState, "supportState");
+            if (version != CURRENT_VERSION || simulationTick < 0) {
+                throw new IllegalArgumentException("invalid Lao Wang actor continuation state");
+            }
+        }
     }
 
     private static String requireNonBlank(String value, String field) {

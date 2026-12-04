@@ -10,6 +10,7 @@ import StockMainAction.model.user.UserAccount;
 import StockMainAction.util.logging.MarketLogger;
 import java.util.List;
 import java.util.Random;
+import StockMainAction.model.random.DeterministicRandom;
 
 /**
  * 噪音交易者（遊玩用）
@@ -17,11 +18,21 @@ import java.util.Random;
  * - 不改變台股撮合規則，只是增加市場參與者與主動性
  */
 public class NoiseTraderAI implements Trader {
-    private static final MarketLogger LOGGER = MarketLogger.getInstance();
+    private static MarketLogger generalMarketLogger() {
+        return MarketLogger.getInstance();
+    }
 
-    private static void logOptionalFailure(Exception ex) {
-        LOGGER.debugThrottled("噪音策略選配訊號降級：" + ex.getMessage(),
-                "STRATEGY_FALLBACK", "noise", 60_000);
+    private void logOptionalFailure(Exception ex) {
+        String message = "噪音策略選配訊號降級：" + ex.getMessage();
+        StockMarketModel owner = model;
+        if (owner != null) owner.markCareerNpcDecisionCaptureInDoubt();
+        if (owner == null) {
+            generalMarketLogger().debugThrottled(
+                    message, "STRATEGY_FALLBACK", "noise", 60_000);
+            return;
+        }
+        owner.recordNoiseTraderAIMarketLog(
+                this, message, "STRATEGY_FALLBACK", "noise", 60_000);
     }
 
     private final String traderId;
@@ -42,12 +53,17 @@ public class NoiseTraderAI implements Trader {
     // [ADAPT] 參數上限/下限
     private volatile NoiseTradingConfig tradingConfig = NoiseTradingConfig.defaults();
     public void setTradingConfig(NoiseTradingConfig config) {
+        assertCareerDecisionMutationAdmitted();
         tradingConfig = java.util.Objects.requireNonNull(config);
+    }
+
+    boolean isBoundToNoiseTraderDiagnosticOwner(StockMarketModel candidate) {
+        return candidate != null && model == candidate;
     }
 
     public NoiseTraderAI(double initialCash, int initialStocks, String traderId,
                          StockMarketModel model, OrderBook orderBook, Stock stock) {
-        this(initialCash, initialStocks, traderId, model, orderBook, stock, new Random());
+        this(initialCash, initialStocks, traderId, model, orderBook, stock, new DeterministicRandom());
     }
 
     public NoiseTraderAI(double initialCash, int initialStocks, String traderId,
@@ -62,14 +78,18 @@ public class NoiseTraderAI implements Trader {
 
     // 由模型每 tick 注入最新命中率
     public void setNoiseSignalQuality(StockMarketModel.NoiseSignalQuality q) {
+        assertCareerDecisionMutationAdmitted();
         this.noiseQuality = q;
     }
 
     public void setNoiseAdaptiveConfig(StockMarketModel.NoiseAdaptiveConfig cfg) {
+        if (cfg == null) return;
+        assertCareerDecisionMutationAdmitted();
         this.adaptiveConfig = cfg;
     }
 
     public void setAdaptiveEnabled(boolean enabled) {
+        assertCareerDecisionMutationAdmitted();
         this.adaptiveEnabled = enabled;
     }
 
@@ -82,6 +102,159 @@ public class NoiseTraderAI implements Trader {
     public String getTraderType() {
         // 讓 UI / log 能看到不同噪音交易者
         return traderId;
+    }
+
+    /** Read-only logical cooldown state for the Phase 2F.2A capture seam. */
+    public int getCooldownTicksForSnapshot() { return Math.max(0, cooldownTicks); }
+
+    CareerNoiseTraderDecisionOwnerSnapshot.DecisionState
+            captureCareerDecisionStateForOwner(
+                    StockMarketModel.CareerNoiseTraderDecisionCapturePermit permit) {
+        java.util.Objects.requireNonNull(permit, "permit").consumeFor(this);
+        return careerDecisionStateForOwner();
+    }
+
+    final boolean matchesCareerDecisionStateForOwner(
+            CareerNoiseTraderDecisionOwnerSnapshot.DecisionState expected) {
+        return careerDecisionStateForOwner().equals(
+                java.util.Objects.requireNonNull(expected, "expected"));
+    }
+
+    private CareerNoiseTraderDecisionOwnerSnapshot.DecisionState careerDecisionStateForOwner() {
+        StockMarketModel.NoiseSignalQuality quality = noiseQuality;
+        StockMarketModel.NoiseAdaptiveConfig adaptive = adaptiveConfig;
+        NoiseTradingConfig trading = tradingConfig;
+        return new CareerNoiseTraderDecisionOwnerSnapshot.DecisionState(
+                traderId, cooldownTicks, adaptiveEnabled,
+                copyNoiseSignalQuality(quality), copyNoiseAdaptiveConfig(adaptive),
+                copyNoiseTradingConfig(trading));
+    }
+
+    private static CareerNoiseTraderDecisionOwnerSnapshot.SignalQuality
+            copyNoiseSignalQuality(StockMarketModel.NoiseSignalQuality source) {
+        if (source == null) {
+            return null;
+        }
+        return new CareerNoiseTraderDecisionOwnerSnapshot.SignalQuality(
+                source.longHitRate01, source.shortHitRate01, source.sampleN,
+                source.updatedAtMs, source.enabled);
+    }
+
+    private static CareerNoiseTraderDecisionOwnerSnapshot.AdaptiveConfig
+            copyNoiseAdaptiveConfig(StockMarketModel.NoiseAdaptiveConfig source) {
+        if (source == null) {
+            return null;
+        }
+        return new CareerNoiseTraderDecisionOwnerSnapshot.AdaptiveConfig(
+                source.enabled, source.sampleMin, source.followHi, source.followLo,
+                source.biasWeight, source.maxChaseTicks, source.marketProbMin,
+                source.marketProbMax, source.cancelProbBase, source.cancelProbSlope,
+                source.replaceThBase, source.replaceThSlope);
+    }
+
+    private static CareerNoiseTraderDecisionOwnerSnapshot.TradingConfig
+            copyNoiseTradingConfig(NoiseTradingConfig source) {
+        if (source == null) {
+            return null;
+        }
+        return new CareerNoiseTraderDecisionOwnerSnapshot.TradingConfig(
+                source.enabled(), source.cooldownMin(), source.cooldownMax(),
+                source.volumeMin(), source.volumeMax(), source.buyProbability(),
+                source.marketProbability(), source.cancelProbability(),
+                source.cancelDeviation());
+    }
+
+    /** Restore-only logical cadence state. */
+    public void restoreContinuationState(int restoredCooldownTicks) {
+        if (model != null) model.assertRestoreMutationAllowed();
+        if (restoredCooldownTicks < 0) {
+            throw new IllegalArgumentException("noise cooldown must not be negative");
+        }
+        cooldownTicks = restoredCooldownTicks;
+    }
+
+    final void validateCareerDecisionStateForRestore(
+            CareerNoiseTraderDecisionOwnerSnapshot.DecisionState restored,
+            String expectedTraderId, long restoreClockMillis) {
+        if (model == null || !model.isCareerSession() || restored == null
+                || !expectedTraderId.equals(traderId)
+                || !traderId.equals(restored.traderId())
+                || restored.cooldownTicks() < 0
+                || restored.tradingConfig() == null) {
+            throw new IllegalArgumentException("invalid Career NoiseTrader decision state");
+        }
+        restoreNoiseQuality(restored.noiseQuality(), restoreClockMillis);
+        restoreAdaptiveConfig(restored.adaptiveConfig());
+        restoreTradingConfig(restored.tradingConfig());
+    }
+
+    final void restoreCareerDecisionStateForOwner(
+            CareerNoiseTraderDecisionOwnerSnapshot.DecisionState restored,
+            String expectedTraderId, long restoreClockMillis) {
+        validateCareerDecisionStateForRestore(restored, expectedTraderId, restoreClockMillis);
+        model.assertRestoreMutationAllowed();
+        cooldownTicks = restored.cooldownTicks();
+        adaptiveEnabled = restored.adaptiveEnabled();
+        noiseQuality = restoreNoiseQuality(restored.noiseQuality(), restoreClockMillis);
+        adaptiveConfig = restoreAdaptiveConfig(restored.adaptiveConfig());
+        tradingConfig = restoreTradingConfig(restored.tradingConfig());
+    }
+
+    static StockMarketModel.NoiseSignalQuality restoreNoiseQuality(
+            CareerNoiseTraderDecisionOwnerSnapshot.SignalQuality source,
+            long restoreClockMillis) {
+        if (source == null) return null;
+        if (!Double.isFinite(source.longHitRate01()) || source.longHitRate01() < 0
+                || source.longHitRate01() > 1
+                || !Double.isFinite(source.shortHitRate01()) || source.shortHitRate01() < 0
+                || source.shortHitRate01() > 1 || source.sampleN() < 0
+                || source.updatedAtMs() > restoreClockMillis) {
+            throw new IllegalArgumentException("invalid Career NoiseTrader signal quality");
+        }
+        return new StockMarketModel.NoiseSignalQuality(source.longHitRate01(),
+                source.shortHitRate01(), source.sampleN(), source.updatedAtMs(), source.enabled());
+    }
+
+    static StockMarketModel.NoiseAdaptiveConfig restoreAdaptiveConfig(
+            CareerNoiseTraderDecisionOwnerSnapshot.AdaptiveConfig source) {
+        if (source == null) return null;
+        if (source.sampleMin() < 0 || !inRange(source.followHi(), 0, 1)
+                || !inRange(source.followLo(), 0, 1) || source.followLo() > source.followHi()
+                || !inRange(source.biasWeight(), 0, 1) || source.maxChaseTicks() < 0
+                || source.maxChaseTicks() > 10 || !inRange(source.marketProbMin(), 0, 1)
+                || !inRange(source.marketProbMax(), 0, 1)
+                || source.marketProbMin() > source.marketProbMax()
+                || !inRange(source.cancelProbBase(), 0, 1)
+                || !inRange(source.cancelProbSlope(), 0, 5)
+                || !inRange(source.replaceThBase(), 0, 0.1)
+                || !inRange(source.replaceThSlope(), 0, 0.2)) {
+            throw new IllegalArgumentException("invalid Career NoiseTrader adaptive config");
+        }
+        return new StockMarketModel.NoiseAdaptiveConfig(source.enabled(), source.sampleMin(),
+                source.followHi(), source.followLo(), source.biasWeight(), source.maxChaseTicks(),
+                source.marketProbMin(), source.marketProbMax(), source.cancelProbBase(),
+                source.cancelProbSlope(), source.replaceThBase(), source.replaceThSlope());
+    }
+
+    static NoiseTradingConfig restoreTradingConfig(
+            CareerNoiseTraderDecisionOwnerSnapshot.TradingConfig source) {
+        if (source == null || source.cooldownMin() < 1 || source.cooldownMax() < source.cooldownMin()
+                || source.cooldownMax() > 500 || source.volumeMin() < 1
+                || source.volumeMax() < source.volumeMin() || source.volumeMax() > 100000
+                || !inRange(source.buyProbability(), 0, 1)
+                || !inRange(source.marketProbability(), 0, 1)
+                || !inRange(source.cancelProbability(), 0, 1)
+                || !inRange(source.cancelDeviation(), 0.0001, 0.50)) {
+            throw new IllegalArgumentException("invalid Career NoiseTrader trading config");
+        }
+        return new NoiseTradingConfig(source.enabled(), source.cooldownMin(),
+                source.cooldownMax(), source.volumeMin(), source.volumeMax(),
+                source.buyProbability(), source.marketProbability(),
+                source.cancelProbability(), source.cancelDeviation());
+    }
+
+    private static boolean inRange(double value, double minimum, double maximum) {
+        return Double.isFinite(value) && value >= minimum && value <= maximum;
     }
 
     @Override
@@ -111,6 +284,7 @@ public class NoiseTraderAI implements Trader {
      * 每個 tick 呼叫一次，隨機做小額主動交易
      */
     public void makeDecision() {
+        assertCareerDecisionMutationAdmitted();
         if (orderBook == null || stock == null) return;
         NoiseTradingConfig baseline = tradingConfig;
         if (!baseline.enabled()) return;
@@ -230,7 +404,10 @@ public class NoiseTraderAI implements Trader {
                 // 限價：順勢→侵略（bestAsk+追價tick）；逆勢→保守（bestBid 附近）
                 double px = followTrend ? (bestAsk + chaseTicks * orderBook.getTickSize(bestAsk)) : bestBid;
                 px = orderBook.adjustPriceToUnit(px);
-                Order o = Order.createLimitBuyOrder(px, vol, this);
+                if (!Double.isFinite(px) || px <= 0.0) {
+                    cooldownTicks = 1;
+                    return;
+                }
                 executeIntent(orderBook, OrderIntent.limit(OrderSide.BUY, vol, px, "noise limit buy"));
             }
         } else {
@@ -248,13 +425,23 @@ public class NoiseTraderAI implements Trader {
                 // 限價：順勢→侵略（bestBid-追價tick）；逆勢→保守（bestAsk 附近）
                 double px = followTrend ? (bestBid - chaseTicks * orderBook.getTickSize(bestBid)) : bestAsk;
                 px = orderBook.adjustPriceToUnit(px);
-                Order o = Order.createLimitSellOrder(px, vol, this);
+                if (!Double.isFinite(px) || px <= 0.0) {
+                    cooldownTicks = 1;
+                    return;
+                }
                 executeIntent(orderBook, OrderIntent.limit(OrderSide.SELL, vol, px, "noise limit sell"));
             }
         }
 
         // 下一次下單延遲 1~3 tick
         cooldownTicks = cdMin + random.nextInt(Math.max(1, cdMax - cdMin + 1));
+    }
+
+    private void assertCareerDecisionMutationAdmitted() {
+        if (model != null && model.isCareerSession()) {
+            model.assertCareerOrderAdmissionAllowed(
+                    StockMarketModel.CareerOrderMutation.PROCESS_ORDERS, null, this);
+        }
     }
 
     // [ADAPT] 撤單策略：命中率越低，撤單越積極（只撤自己的掛單）

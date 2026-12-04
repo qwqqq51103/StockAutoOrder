@@ -5,6 +5,7 @@ import StockMainAction.model.game.GameMode;
 import StockMainAction.model.game.GameSettings;
 import StockMainAction.model.game.SimulationSpeed;
 import java.awt.BorderLayout;
+import java.awt.Dimension;
 import java.awt.FlowLayout;
 import java.awt.Font;
 import java.awt.GridBagConstraints;
@@ -48,6 +49,7 @@ public class GameDashboardPanel extends JPanel {
     public GameDashboardPanel() {
         setLayout(new BorderLayout(8, 8));
         setBorder(BorderFactory.createTitledBorder("人機對戰"));
+        setMinimumSize(new Dimension(470, 420));
         add(createControlPanel(), BorderLayout.NORTH);
         add(createCompetitionPanel(), BorderLayout.CENTER);
     }
